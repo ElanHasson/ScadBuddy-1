@@ -14,8 +14,15 @@ public sealed record TextRun(string Text, bool Bold = false, bool Italic = false
 /// </summary>
 public static class TaskText
 {
+	// A link's target may hold one level of parentheses (https://host/a_(b)). Emphasis takes a
+	// link inside it only whole, so a '_' or '*' in the link's address does not end it, and each
+	// link has one parse: an opening mark that never closes does not backtrack through the links.
+	const string Link = @"\[([^\]]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)";
+	const string LinkBody = @"\[[^\]]+\]\((?:[^()\s]|\([^()\s]*\))+\)";
+	const string Inner = @"((?:" + LinkBody + @"|(?!" + LinkBody + @").)+?)";
+
 	// Leftmost match wins; at one place, a link, then bold before italic.
-	static readonly Regex Inline = new(@"\[([^\]]+)\]\(([^)\s]+)\)|\*\*(.+?)\*\*|__(.+?)__|\*(.+?)\*|_(.+?)_|`(.+?)`", RegexOptions.CultureInvariant);
+	static readonly Regex Inline = new(Link + @"|\*\*" + Inner + @"\*\*|__" + Inner + @"__|\*" + Inner + @"\*|_" + Inner + @"_|`(.+?)`", RegexOptions.CultureInvariant);
 	static readonly Regex Paragraph = new("\n\\s*\n", RegexOptions.CultureInvariant);
 	static readonly Regex ListMark = new(@"^\s*([-*+]|\d+\.)\s+", RegexOptions.CultureInvariant);
 

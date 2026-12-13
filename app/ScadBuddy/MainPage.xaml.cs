@@ -151,7 +151,14 @@ public partial class MainPage : ContentPage
 			_ = Launcher.OpenAsync(link);
 			return;
 		}
-		await Navigation.PopToRootAsync();
+		// An async void's exception would end the app; a link that cannot close the task screens
+		// stays where it is. The logcat line names the error type only, never the link.
+		try { await Navigation.PopToRootAsync(); }
+		catch (Exception error)
+		{
+			Android.Util.Log.Warn(TaskInbox.LogTag, $"task_link outcome=not_opened error={error.GetType().Name}");
+			return;
+		}
 		Web.Source = link.AbsoluteUri;
 	}
 #else
