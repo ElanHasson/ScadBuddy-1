@@ -6,12 +6,14 @@ any file but a small one, so the API's process keeps no layout's working memory.
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import os
 import resource
 import subprocess
 import sys
 import time
+import zipfile
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -45,12 +47,18 @@ from scadbuddy.core.settings import Settings
 from scadbuddy.crud.print import RemotePrinterStore
 from scadbuddy.main import create_app
 from scadbuddy.render import objects3mf
-from scadbuddy.render.bambu3mf import PlateParts, write_bambu_3mf, write_plates_3mf
+from scadbuddy.render.bambu3mf import (
+    PROJECT_SETTINGS_NAME,
+    PlateParts,
+    write_bambu_3mf,
+    write_plates_3mf,
+)
 from scadbuddy.render.plate import plate_for
 from scadbuddy.render.split import ColourPart
 from tests.analyzers.conftest import output as output_meta
 from tests.bambuddy.test_layout_child import _sphere_file
 from tests.crud.test_crud_access_codes import _app, _remote
+from tests.test_layout_refusal import _cut
 
 H2C = plate_for("H2C")
 BACKEND = Path(__file__).resolve().parents[2]
@@ -453,6 +461,129 @@ async def test_a_layout_that_raises_skips_plate_fit_and_the_other_checks_run(
     assert missing.name == "plate"
     assert missing.reason == reason
     builtin.forget_plate_problems()
+
+
+@pytest.mark.parametrize("in_children", [False, True])
+async def test_a_damaged_multi_plate_file_skips_plate_fit_alike_in_a_thread_and_a_child(
+    tmp_path: Path,
+    children: ChildLayouts,
+    every_file_is_large: None,
+    in_children: bool,
+) -> None:
+    """A multi-plate file whose model entries are cut off (#10351): the layout cannot
+    read it. In a thread and in a child alike, plate fit is in `skipped` with the
+    layout's own refusal, and the report comes back."""
+    builtin.forget_plate_problems()
+    model = tmp_path / "plates.3mf"
+    _two_plates(model)
+    model.write_bytes(_cut(model.read_bytes()))
+    if not in_children:
+        use_layouts(None)
+    context = _context(model)
+
+    await lay_out_for_plate_fit(context)
+
+    report = build_report(context, [], detail="advanced")
+    skipped = {row.id: row for row in report.skipped}
+    [missing] = skipped["SB4001"].missing
+    assert missing.name == "plate"
+    assert missing.reason is not None
+    assert missing.reason.startswith("This file cannot be read, so it was not sliced or sent (")
+    assert children.started == (1 if in_children else 0)
+    builtin.forget_plate_problems()
+
+
+async def test_a_file_the_server_cannot_lay_out_judges_no_tower_and_plate_fit_says_why(
+    tmp_path: Path, every_file_is_large: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`layout-stopped` (#10351): the tower check judges nothing and says nothing of its
+    own; the reason reaches the person through plate fit, which is skipped with the
+    layout's refusal for the same file."""
+    builtin.forget_plate_problems()
+    model = tmp_path / "plates.3mf"
+    _two_plates(model)
+    payload = model.read_bytes()
+    context = _context(model)
+    _replate_forbidden(monkeypatch)
+    refusing = _Refusing(LAYOUT_STOPPED_PROBLEM)
+    replaced = use_layouts(refusing)
+    try:
+        tower = await tower_checked(
+            payload,
+            H2C,
+            choice=PrimeTowerChoice(enabled=True),
+            overrides={},
+            template={},
+            plates=None,
+        )
+        await lay_out_for_plate_fit(context)
+    finally:
+        use_layouts(replaced)
+
+    assert tower is None
+    report = build_report(context, [], detail="advanced")
+    skipped = {row.id: row for row in report.skipped}
+    [missing] = skipped["SB4001"].missing
+    assert missing.reason == f"refused: {LAYOUT_STOPPED_PROBLEM}"
+    builtin.forget_plate_problems()
+
+
+async def test_a_kept_layout_has_its_boxes_again_after_the_memo_dropped_them(
+    payload: bytes,
+    children: ChildLayouts,
+    every_file_is_large: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#10351: a layout answered from the process's kept files gets the boxes its child
+    read, so the judgement parses no mesh here even after `objects3mf._BOXES` dropped
+    the file."""
+    first = await tower_checked(payload, H2C, plates=None, **ASKED)
+    objects3mf.forget_plate_boxes()
+
+    def no_parse(*args: Any, **named: Any) -> Any:
+        raise AssertionError("this process parsed the laid-out file's meshes")
+
+    monkeypatch.setattr(objects3mf, "_plate_boxes", no_parse)
+
+    again = await tower_checked(payload, H2C, plates=None, **ASKED)
+
+    assert again == first and first is not None
+    assert children.started == 1
+
+
+async def test_a_kept_layout_that_left_the_file_as_found_has_its_boxes_again(
+    payload: bytes, children: ChildLayouts, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A layout that changes nothing answers the file as found: the boxes its child
+    read are that file's, and a second ask, answered from the kept layouts, gives them
+    back after the memo dropped them."""
+    with zipfile.ZipFile(io.BytesIO(payload)) as source:
+        kept = {name: source.read(name) for name in source.namelist()}
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as copy:
+        for name, data in kept.items():
+            # With no project settings nothing can be stated into the file: `as_is`.
+            if name != PROJECT_SETTINGS_NAME:
+                copy.writestr(name, data)
+    as_found = out.getvalue()
+    target = Target(H2C)
+    expected = objects3mf.plate_boxes(as_found)
+    objects3mf.forget_plate_boxes()
+
+    assert await children.laid_out(as_found, target, None) is as_found
+    assert children.started == 1
+    objects3mf.forget_plate_boxes()
+
+    def no_parse(*args: Any, **named: Any) -> Any:
+        raise AssertionError("this process parsed the file's meshes")
+
+    monkeypatch.setattr(objects3mf, "_plate_boxes", no_parse)
+
+    assert await children.laid_out(as_found, target, None) is as_found
+    assert children.started == 1
+    again = objects3mf.kept_plate_boxes(as_found)
+    assert again is not None and again.count == expected.count
+    assert sorted(again.boxes) == sorted(expected.boxes)
 
 
 async def test_a_one_plate_file_and_a_small_file_start_no_child(

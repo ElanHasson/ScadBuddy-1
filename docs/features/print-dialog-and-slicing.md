@@ -396,8 +396,8 @@ kept as files, and the refusals are the worker's (`layout-stopped`, `layout-busy
 tower check whose layout a busy server did not end answers `prime_tower_pending`, and
 the next check starts the layout again; plate fit of a file the server could not lay
 out is in the report's `skipped`, with the reason. The child also reads the laid-out
-file's plate boxes (`ChildLayouts` `boxes`), so the judgement parses no mesh in the
-API's process. A process that serves the print queue itself (one process: development
+file's plate boxes (`ChildLayouts` `boxes`), and the process keeps them by the layout's
+key beside its kept layouts, so the judgement parses no mesh in the API's process. A process that serves the print queue itself (one process: development
 and the tests) lays out in threads.
 
 A check's layout of a small file stays in a thread (`send.checks_in_child`,
@@ -463,7 +463,9 @@ process (`file_facts.FactWorkers`, set in `slicing/component.py` `_run` with the
 layouts), before its readers ask: a native check (`print_run.check_print`) and the
 analyzers' context (`analyzers/gather.py` `_warm_model`) call `file_facts.warm`. A
 worker that fails leaves the file to the readers' own threads. A check on Bambuddy's
-path reads its file through Bambuddy's client and is not warmed.
+path reads its file through Bambuddy's client and is not warmed, and neither is a
+sliced file (`filaments_of` with `sliced`): the first read of its slots is in a
+thread.
 
 Plate fit's layout of a multi-plate file is waited for within the run's one wait
 (`RUN_GEOMETRY_WAIT_S`, shared with the mesh's): past it the report says
