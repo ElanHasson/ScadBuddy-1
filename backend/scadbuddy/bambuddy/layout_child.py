@@ -24,8 +24,9 @@ file only. Where the kernel stops one process for a container's memory, a layout
 takes too much is that process (``oom_score_adj``), not the worker with its printer
 watches; `render/repair_child.py` says when it stops the whole container instead.
 
-`ChildLayouts` is the worker's side: the process's layouts (`send.use_layouts`), at most
-`MAX_CONCURRENT` children at a time.
+`ChildLayouts` is the side of the process that asks: its layouts (`send.use_layouts`),
+at most `MAX_CONCURRENT` children at a time in the print worker, and
+`slicing/component.py` `API_LAYOUTS` in the API (#10249).
 
 What a layout's limits measure (#10276). A child has two limits, both of its own run and
 neither of its wait for a slot: its processor time (`CHILD_CPU_S`, the kernel's
@@ -62,6 +63,9 @@ The job directory is the worker's own, made for one layout and removed after it:
 - ``target.json``: the `send.Target`, checked against its types when it is read.
 - ``laid.3mf``: the answer, written by the child; absent when the layout is the file as
   found (``same``).
+- ``boxes.json``: each plate's box of the laid-out file (`render/objects3mf.py`
+  `plate_boxes`), when the worker asked for them (`ChildLayouts` ``boxes``): the API's
+  tower judgement reads them, and so parses no mesh in its own process (#10249).
 - ``refused.json``: the layout's `ApiError` (a plate that does not fit, part settings
   the file cannot take); ``raised.json``: the class names and text of any other exception
   it raised, which the worker raises as the refusal a layout in a thread raises
@@ -89,6 +93,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
 
+import numpy as np
 from fastapi import status
 from pydantic import TypeAdapter
 from temporalio import activity
@@ -97,6 +102,7 @@ from scadbuddy.bambuddy.errors import LAYOUT_BUSY_PROBLEM
 from scadbuddy.bambuddy.file_slots import LoopGate
 from scadbuddy.bambuddy.send import Target, _laid_out_for, class_name, layout_refusal
 from scadbuddy.core.problems import ApiError
+from scadbuddy.render.objects3mf import PlateBoxes, keep_plate_boxes, plate_boxes
 
 logger = logging.getLogger(__name__)
 
@@ -161,6 +167,9 @@ LAID = "laid.3mf"
 SAME = "same"
 REFUSED = "refused.json"
 RAISED = "raised.json"
+BOXES = "boxes.json"
+#: The child's argument that asks for ``boxes.json``.
+WITH_BOXES = "boxes"
 
 _TARGET: TypeAdapter[Target] = TypeAdapter(Target)
 
@@ -210,11 +219,45 @@ def _limit_cpu(seconds: float) -> None:
         resource.setrlimit(resource.RLIMIT_CPU, (soft, soft + CPU_GRACE_S))
 
 
+def _write_boxes(directory: Path, laid: bytes) -> None:
+    """``laid``'s plate boxes as ``boxes.json``. Advisory: a file whose boxes cannot be
+    read has none here, and the reader that wants them reads the file itself and says
+    why."""
+    try:
+        read = plate_boxes(laid)
+        sent = {
+            "count": read.count,
+            "boxes": {str(index): box.tolist() for index, box in read.boxes.items()},
+        }
+        (directory / BOXES).write_text(json.dumps(sent))
+    except Exception as error:
+        logger.info("the laid-out file's boxes were not read: %s", type(error).__name__)
+
+
+def _read_boxes(directory: Path) -> PlateBoxes | None:
+    """The child's ``boxes.json``, checked: ``None`` for none, or one that is not each
+    plate's two finite corners."""
+    try:
+        sent = json.loads((directory / BOXES).read_text())
+        boxes = {
+            int(index): np.array(box, dtype=np.float64) for index, box in sent["boxes"].items()
+        }
+        count = int(sent["count"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    if count < 1 or any(
+        box.shape != (2, 3) or not np.isfinite(box).all() for box in boxes.values()
+    ):
+        return None
+    return PlateBoxes(boxes, count)
+
+
 def main(argv: list[str], layout: Callable[..., bytes] = _laid_out_for) -> int:
     where, *limits = argv
     directory = Path(where)
     if limits:
         _limit_cpu(float(limits[0]))
+    with_boxes = len(limits) > 1 and limits[1] == WITH_BOXES
     # A process may always raise its own score; a system with no /proc changes nothing.
     with contextlib.suppress(OSError):
         Path("/proc/self/oom_score_adj").write_text(OOM_SCORE_ADJ)
@@ -258,6 +301,8 @@ def main(argv: list[str], layout: Callable[..., bytes] = _laid_out_for) -> int:
         (directory / SAME).touch()
     else:
         (directory / LAID).write_bytes(laid)
+    if with_boxes:
+        _write_boxes(directory, laid)
     return 0
 
 
@@ -445,6 +490,14 @@ def _write_job(directory: Path, payload: bytes, target: Target, mended: bytes | 
 
 
 def _read_answer(directory: Path, payload: bytes) -> bytes:
+    laid = _read_laid(directory, payload)
+    boxes = _read_boxes(directory)
+    if boxes is not None:
+        keep_plate_boxes(laid, boxes)
+    return laid
+
+
+def _read_laid(directory: Path, payload: bytes) -> bytes:
     refused = directory / REFUSED
     if refused.exists():
         raise _refusal(json.loads(refused.read_text()))
@@ -482,7 +535,10 @@ class ChildLayouts:
     its callers' answer (`shared` waits for that keep, `aclose` stops it). One keep
     runs at a time: a layout made while one is under way is not kept there.
     The wait for a slot has no limit of its own. A layout that every caller left stops
-    its child."""
+    its child.
+
+    With ``boxes`` each child also reads the laid-out file's plate boxes, which this
+    process keeps as `render/objects3mf.py` `plate_boxes`' answer for that file."""
 
     def __init__(
         self,
@@ -494,7 +550,9 @@ class ChildLayouts:
         directory: Path | None = None,
         kept: Path | None = None,
         shared: SharedLayouts | None = None,
+        boxes: bool = False,
     ) -> None:
+        self._boxes = boxes
         self._cpu = cpu
         self._wall = wall
         self._directory = directory
@@ -660,6 +718,7 @@ class ChildLayouts:
                 CHILD_MODULE,
                 str(directory),
                 str(self._cpu),
+                *((WITH_BOXES,) if self._boxes else ()),
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE,
             )

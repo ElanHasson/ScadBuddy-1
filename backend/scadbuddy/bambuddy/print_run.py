@@ -184,7 +184,7 @@ from scadbuddy.bambuddy.supports import (
     wanted_settings,
     without_overridden,
 )
-from scadbuddy.bambuddy.tower_check import TowerCheck, tower_check
+from scadbuddy.bambuddy.tower_check import TowerCheck, TowerLayoutBusyError, tower_checked
 from scadbuddy.bambuddy.trays import (
     colour_word,
     held_tray_plan,
@@ -1932,18 +1932,15 @@ async def check_tower(
     payload = repaired if repaired is not None else await source.fetched_3mf(client)
     if payload is None:
         return None
-    return await traced_thread(
-        "print_check.tower_check",
-        partial(
-            tower_check,
+    with span("print_check.tower_check"):
+        return await tower_checked(
             payload,
             plate_for(printer_model),
             choice=request.prime_tower,
             overrides=tower_overrides(request),
             template=source.print_settings,
             plates=request.asked_plates(),
-        ),
-    )
+        )
 
 
 #: How long a print check waits for the tower's judgement (#10194), seconds. The
@@ -1957,14 +1954,15 @@ CHECK_TOWER_WAIT_S = 3.0
 _TowerKey = tuple[str, str, str]
 _CHECK_TOWERS: OrderedDict[_TowerKey, asyncio.Task[TowerCheck | None]] = OrderedDict()
 TOWERS_KEPT = 32
-#: How many judgements may run at one time. A judgement lays out the whole file in a
-#: thread and outlives its request, and each tower choice the dialog sends is a new one.
+#: How many judgements may run at one time. A judgement lays out the whole file (in a
+#: child process or a thread, `tower_check.tower_checked`) and outlives its request,
+#: and each tower choice the dialog sends is a new one.
 #: Past this, a check answers pending and starts nothing; a later check starts it.
 TOWERS_RUNNING = 2
 #: The judgements whose work still runs, whatever :data:`_CHECK_TOWERS` holds: the cap
 #: counts these. A judgement is never cancelled, because a cancel would end the task
-#: and leave its layout thread running uncounted. So a judgement leaves this set only
-#: when its thread has returned.
+#: and leave a layout's thread running uncounted. So a judgement leaves this set only
+#: when its work has ended.
 _TOWER_WORK: set[asyncio.Task[TowerCheck | None]] = set()
 #: The checks that wait for each judgement now.
 _TOWER_WAITERS: Counter[_TowerKey] = Counter()
@@ -2052,7 +2050,12 @@ def _tower_ended(key: _TowerKey, ended: asyncio.Task[TowerCheck | None]) -> None
         # one until a check reads it.
         failure = ended.exception()
         failure = None if isinstance(failure, LayoutRefusedError) else failure
-    if failure is not None:
+    if isinstance(failure, TowerLayoutBusyError):
+        # Nothing was judged and nothing is wrong with the file: not kept, so the next
+        # check of the key starts the layout again.
+        if _CHECK_TOWERS.get(key) is ended and not _TOWER_WAITERS[key]:
+            del _CHECK_TOWERS[key]
+    elif failure is not None:
         # The exception is read here, so asyncio does not report it as never retrieved.
         # A check that waits raises it to its own request, which logs it, so the
         # judgement is dropped. With no check waiting it is logged here and kept: the
@@ -2070,10 +2073,10 @@ def _tower_ended(key: _TowerKey, ended: asyncio.Task[TowerCheck | None]) -> None
 
 def _room_for_tower() -> bool:
     """Whether one more judgement may start: fewer than :data:`TOWERS_RUNNING` still
-    run. A judgement of a tower choice the dialog has left counts until its thread
-    returns, so a caller cannot start threads past the cap by asking for many files or
-    choices. A task of a closed event loop (a test's earlier app) never ends and is
-    not counted."""
+    run. A judgement of a tower choice the dialog has left counts until its work has
+    ended (a layout in a child process or a thread, `tower_check.tower_checked`), so a
+    caller cannot start layouts past the cap by asking for many files or choices. A task
+    of a closed event loop (a test's earlier app) never ends and is not counted."""
     loop = asyncio.get_running_loop()
     for task in [task for task in _TOWER_WORK if task.done() or task.get_loop() is not loop]:
         _TOWER_WORK.discard(task)
@@ -2091,9 +2094,11 @@ async def check_tower_soon(
     judgement, waits :data:`CHECK_TOWER_WAIT_S`, and answers pending when the file's
     layout takes longer. That judgement runs on, and the next check of the same file,
     printer and tower choices reads it (a judgement is read once, then judged again from
-    the kept layout, `bambuddy/tower_check.py` `_LAID_OUT`). A file whose layout raised is
-    `TowerChecked.refused` (#10311), kept for :data:`TOWER_REFUSAL_KEPT_S` so the checks
-    that follow start no layout of it."""
+    the kept layout: `bambuddy/tower_check.py` `_LAID_OUT`, or the process's layouts'
+    own kept file). A layout that a busy server did not end
+    (`tower_check.TowerLayoutBusyError`) is pending too, and the next check starts it
+    again. A file whose layout raised is `TowerChecked.refused` (#10311), kept for
+    :data:`TOWER_REFUSAL_KEPT_S` so the checks that follow start no layout of it."""
     if source.is_sliced or printer_model is None:
         return TowerChecked()
     payload = repaired if repaired is not None else await source.fetched_3mf(client)
@@ -2128,6 +2133,9 @@ async def check_tower_soon(
         del _CHECK_TOWERS[key]
     try:
         return TowerChecked(running.result())
+    except TowerLayoutBusyError:
+        # The server did not end the layout in its time: a later check starts it again.
+        return TowerChecked(pending=True)
     except LayoutRefusedError as refused:
         _keep_refusal(key, refused.detail)
         return TowerChecked(refused=refused.detail)
