@@ -324,7 +324,7 @@ go.opentelemetry.io/proto/slim/otlp/common/v1
 go.opentelemetry.io/proto/slim/otlp/logs/v1
 go.opentelemetry.io/proto/slim/otlp/metrics/v1
 go.opentelemetry.io/proto/slim/otlp/resource/v1
-# go.temporal.io/api v1.64.4
+# go.temporal.io/api v1.64.5
 ## explicit; go 1.25.4
 go.temporal.io/api/activity/v1
 go.temporal.io/api/batch/v1
@@ -363,6 +363,8 @@ go.temporal.io/api/schedule/v1
 go.temporal.io/api/sdk/v1
 go.temporal.io/api/serviceerror
 go.temporal.io/api/session/v1
+go.temporal.io/api/stream/v1
+go.temporal.io/api/streamservice/v1
 go.temporal.io/api/taskqueue/v1
 go.temporal.io/api/temporalnexus
 go.temporal.io/api/temporalproto
@@ -372,7 +374,7 @@ go.temporal.io/api/worker/v1
 go.temporal.io/api/workflow/v1
 go.temporal.io/api/workflowservice/v1
 go.temporal.io/api/workflowservicemock/v1
-# go.temporal.io/sdk v1.52.0
+# go.temporal.io/sdk v1.53.0
 ## explicit; go 1.26.0
 go.temporal.io/sdk/activity
 go.temporal.io/sdk/client
