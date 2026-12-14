@@ -1337,7 +1337,13 @@ async def camera_worker(
     return Worker(
         client,
         task_queue=settings.temporal_task_queue_camera,
-        activities=[activities.presign, activities.export, footage.delete, footage.list],
+        activities=[
+            activities.presign,
+            activities.export,
+            activities.timelapse,
+            footage.delete,
+            footage.list,
+        ],
     )
 
 
