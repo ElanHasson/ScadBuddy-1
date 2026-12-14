@@ -26,10 +26,10 @@ ARG BOSL2_COMMIT=f47030c41d88d0676bca73be1c6b7ba58564f9dd
 # value. See `slicer-dist` for how to bump it. BAMBU_STUDIO_ASSET_ID is the same
 # asset's id in the REST API, the fallback when the release URL fails (#5706); a bump
 # changes it too.
-ARG BAMBU_STUDIO_VERSION=02.09.02.62
-ARG BAMBU_STUDIO_ASSET=BambuStudio_ubu24-v02.09.02.62-20261124164959.AppImage
-ARG BAMBU_STUDIO_ASSET_ID=787358056
-ARG BAMBU_STUDIO_SHA256_AMD64=01a9d25179df6495ecb3d402628232b31a10cff1f8991f052988383adf680eea
+ARG BAMBU_STUDIO_VERSION=02.09.02.65
+ARG BAMBU_STUDIO_ASSET=BambuStudio_ubuntu24.04-v02.09.02.65-20261208142859.AppImage
+ARG BAMBU_STUDIO_ASSET_ID=849596308
+ARG BAMBU_STUDIO_SHA256_AMD64=7a94fed5e851157dd6ec18877a7657dd6d6407284c592736d3144555ed5bc04c
 
 # ── uv ────────────────────────────────────────────────────────────────────────
 # A FROM line, not `COPY --from=ghcr.io/astral-sh/uv:...`, so Dependabot's
