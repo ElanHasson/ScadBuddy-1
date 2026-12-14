@@ -421,6 +421,35 @@ describe('NeedsYouSection (#6399)', () => {
     expect(within(dialog).getByRole('button', { name: 'Dismiss notice' })).toBeInTheDocument()
   })
 
+  it.each(['pending', 'failed'] as const)(
+    'says one thing for a %s check, even one marked as an older analysis (#10442)',
+    async (state) => {
+      const { user } = renderPage(
+        <NeedsYouHarness>
+          <NeedsYouSection />
+        </NeedsYouHarness>,
+      )
+      await waitFor(() => expect(items()).toHaveLength(2))
+      const check = seedMeshCheck()
+      await waitFor(() => expect(items()).toHaveLength(3))
+      server.use(
+        http.get('/api/v1/render-checks/:id', () =>
+          HttpResponse.json({
+            enabled: true,
+            check: { ...check, state, older_analysis: true, errors: 0, warnings: 0, suggestions: 0 },
+            plate: 1,
+            report: null,
+          }),
+        ),
+      )
+      await user.click(within(item('Mesh check')).getByRole('button', { name: 'Show findings…' }))
+      const dialog = await screen.findByRole('dialog', { name: /Mesh check of/ })
+      const said = state === 'pending' ? 'ScadBuddy is still checking this mesh' : 'The check did not finish'
+      expect(await within(dialog).findByText(new RegExp(said))).toBeInTheDocument()
+      expect(within(dialog).queryByTestId('mesh-check-older')).not.toBeInTheDocument()
+    },
+  )
+
   it('shows nothing while nothing waits', async () => {
     setFlowRunGrant('run-ask', null)
     changeFlowTrigger('trig-render', { grant: null })

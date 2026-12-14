@@ -276,7 +276,9 @@ only the sleeps move; a budget on the real clock fails on a slow runner (#6252).
   reads it (`keep_geometry`), judges `MESH_RULES` with the decisions applied, and records
   one `render_checks` row per file and analysis version (`render_checks/store.py`; after
   an `ANALYSIS_VERSION` bump the sweep checks each file again, and the file's older
-  verdict is read until then, #10442). A verdict that changes the listed notices is a
+  verdict is read until then, #10442; the sweep also runs at each housekeeping tick,
+  `workflows/housekeeping.py` `MESH_CHECKS_SWEEP` on both Schedules, which only starts
+  it in the API process, `RenderChecks.sweep_soon`). A verdict that changes the listed notices is a
   `needs_you.changed` of source `mesh_checks`. Routes `api/render_checks.py`; settings
   `render_mesh_check` and `render_mesh_check_severity`. Tests:
   `tests/test_mesh_check_activity.py`, `tests/api/test_render_checks.py`. With `AnalysisRequest.repair_mesh` on, the analyzers judge that repaired

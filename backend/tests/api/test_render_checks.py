@@ -8,11 +8,13 @@ import base64
 import os
 import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, cast
 
 import httpx
+import psycopg
 import pytest
 import trimesh
 from fastapi import FastAPI
@@ -556,6 +558,205 @@ def test_a_check_of_an_older_analysis_left_pending_takes_no_place_of_this_ones(
     for output_id in (older, current):
         check = _ok(client.get(f"{CHECKS}/{output_id}"))["check"]
         assert (check["state"], check["older_analysis"]) == ("open", False), output_id
+
+
+def _at_this_version(client: TestClient, output_id: str, timeout: float = 30.0) -> Any:
+    """The output's check once it is a verdict of this analysis version."""
+    deadline = time.monotonic() + timeout
+    while True:
+        check = _ok(client.get(f"{CHECKS}/{output_id}"))["check"]
+        if check["state"] in ("clean", "open", "dismissed") and not check["older_analysis"]:
+            return check
+        assert time.monotonic() < deadline, check
+        time.sleep(0.05)
+
+
+@pytest.mark.parametrize(
+    ("detail", "attempts"),
+    [(checks_module.VERSION_MISMATCH, 1), ("ActivityFailureError", 3)],
+    ids=["version mismatch", "activity failure"],
+)
+def test_a_recheck_that_failed_in_the_rollout_is_begun_again_by_the_housekeeping_tick(
+    client: TestClient,
+    model: str,
+    events: Recorded,
+    monkeypatch: pytest.MonkeyPatch,
+    detail: str,
+    attempts: int,
+) -> None:
+    """After a bump the API's first sweep met a worker of the older build, or a transient
+    failure. The next housekeeping tick begins the check again, with no restart and no
+    ``bus.resync``. A ``version_mismatch`` uses up no attempt."""
+    from scadbuddy import main
+
+    output_id = _unchecked_output(client, model, _part_off_the_bed)
+    sha256 = _older_verdict(client, output_id, OLDER_ERRORS)
+    _begin(client, output_id)
+    failed = Verdict(state="failed", detail=detail)
+    assert _checks(client).store.finish(sha256, checks_module.VERSION, failed)
+    assert _ok(client.get(f"{CHECKS}/{output_id}"))["check"]["older_analysis"] is True
+
+    monkeypatch.setattr(checks_module, "RETRY_FAILED_AFTER", timedelta(0))
+    monkeypatch.setattr(checks_module, "FAILED_ATTEMPTS", attempts)
+    state = getattr(client.app.state, STATE_ATTR)  # type: ignore[attr-defined]
+    assert client.portal is not None
+    client.portal.call(main._sweep_mesh_checks, state)
+    check = _at_this_version(client, output_id)
+    assert (check["state"], check["warnings"]) == ("open", 1)
+    assert _notices(events, 1) == 1
+
+
+def test_the_mesh_check_tick_during_a_sweep_runs_one_more_after_it(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A process runs one sweep at a time, and a tick that comes during one is not lost."""
+    checks = _checks(client)
+    assert client.portal is not None
+    client.portal.call(checks.stop_sweeping)  # the start's sweep, if it still runs
+    started: list[int] = []
+    gate = asyncio.Event()
+
+    async def slow_sweep() -> None:
+        started.append(len(started))
+        await gate.wait()
+
+    monkeypatch.setattr(checks, "sweep", slow_sweep)
+
+    async def ticks() -> None:
+        checks.sweep_soon()
+        await asyncio.sleep(0)
+        checks.sweep_soon()
+        checks.sweep_soon()
+        await asyncio.sleep(0.05)
+        assert started == [0], "one sweep at a time"
+        gate.set()
+        await asyncio.sleep(0.05)
+        assert started == [0, 1], "the ticks during the sweep run one more"
+        await checks.stop_sweeping()
+
+    client.portal.call(ticks)
+
+
+@pytest.mark.parametrize("stuck", ["failed", "left pending"])
+def test_the_sweep_begins_again_every_page_of_failed_and_left_pending_checks(
+    client: TestClient, model: str, monkeypatch: pytest.MonkeyPatch, stuck: str
+) -> None:
+    """More files than one page: a rollout can leave every file of a large library so."""
+    outputs = [_unchecked_output(client, model, _off_the_bed(lift)) for lift in (3, 4, 5)]
+    store = _checks(client).store
+    for output_id in outputs:
+        sha256 = _begin(client, output_id)
+        if stuck == "failed":
+            failed = Verdict(state="failed", detail="ActivityFailureError")
+            assert store.finish(sha256, checks_module.VERSION, failed)
+
+    monkeypatch.setattr(checks_module, "RETRY_FAILED_AFTER", timedelta(0))
+    monkeypatch.setattr(checks_module, "LEFT_PENDING", timedelta(0))
+    monkeypatch.setattr(checks_module, "SWEEP_LIMIT", 1)
+    assert client.portal is not None
+    client.portal.call(_checks(client).sweep)
+    checked = [_ok(client.get(f"{CHECKS}/{each}"))["check"]["state"] for each in outputs]
+    assert checked == ["open"] * 3
+
+
+def test_the_sweep_checks_the_outputs_it_missed_before_the_files_of_an_older_analysis(
+    client: TestClient, model: str, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After a bump on a large library the older files' pass is long: a recent output
+    whose ``output.created`` was lost does not wait for it."""
+    older = [_unchecked_output(client, model, _off_the_bed(lift)) for lift in (3, 4)]
+    for output_id in older:
+        _older_verdict(client, output_id, OLDER_ERRORS)
+    missed = _unchecked_output(client, model, _off_the_bed(5))
+    # Its ``output.created`` may reach the listener after the check was turned on again.
+    time.sleep(0.2)
+    state = getattr(client.app.state, STATE_ATTR)  # type: ignore[attr-defined]
+    with psycopg.connect(str(settings.database_url), autocommit=True) as conn:
+        conn.execute(
+            "DELETE FROM render_checks WHERE sha256 = %s", [state.outputs.model_sha(missed)]
+        )
+    checks = _checks(client)
+    check = checks.check
+    order: list[str] = []
+
+    async def recorded(output_id: str) -> None:
+        order.append(output_id)
+        await check(output_id)
+
+    monkeypatch.setattr(checks, "check", recorded)
+    monkeypatch.setattr(checks_module, "SWEEP_LIMIT", 1)
+    assert client.portal is not None
+    client.portal.call(checks.sweep)
+    assert order[0] == missed, order
+    assert sorted(order) == sorted([missed, *older])
+
+
+@pytest.mark.parametrize("left", ["pending", "failed"])
+def test_an_older_check_with_no_verdict_is_not_read_as_an_older_analysis(
+    client: TestClient, model: str, left: str
+) -> None:
+    """An older row that is pending or failed has no counts to show: the file reads as
+    not checked at this version yet."""
+    output_id = _unchecked_output(client, model, _part_off_the_bed)
+    state = getattr(client.app.state, STATE_ATTR)  # type: ignore[attr-defined]
+    sha256: str = state.outputs.model_sha(output_id)
+    store = _checks(client).store
+    store.begin(sha256, OLDER, output_id, retry_after=timedelta(0), attempts=1)
+    if left == "failed":
+        assert store.finish(sha256, OLDER, Verdict(state="failed", detail="TimeoutError"))
+
+    check = _ok(client.get(f"{CHECKS}/{output_id}"))["check"]
+    assert (check["state"], check["older_analysis"]) == ("pending", False)
+    assert _ok(client.get(CHECKS)) == {"checks": []}
+
+
+def _waiting_on_a_lock(conninfo: str, count: int) -> None:
+    """Wait until ``count`` other sessions wait for a row lock."""
+    deadline = time.monotonic() + 10.0
+    with psycopg.connect(conninfo, autocommit=True) as conn:
+        while True:
+            row = conn.execute(
+                """SELECT count(*) FROM pg_stat_activity
+                   WHERE datname = current_database() AND wait_event_type = 'Lock'
+                     AND query LIKE '%%render_checks%%'"""
+            ).fetchone()
+            if row is not None and row[0] >= count:
+                return
+            assert time.monotonic() < deadline, "the writes never waited for the lock"
+            time.sleep(0.02)
+
+
+@pytest.mark.parametrize("first", ["finish", "dismiss"])
+def test_a_dismissal_of_the_older_notice_and_the_end_of_the_new_check_do_not_cross(
+    client: TestClient, model: str, settings: Settings, first: str
+) -> None:
+    """A person dismisses the older analysis's notice while the check at this version
+    ends with the same finding. Whichever commits first, the notice ends dismissed and
+    is no longer listed."""
+    output_id = _unchecked_output(client, model, _part_off_the_bed)
+    sha256 = _older_verdict(client, output_id, OLDER_WARNING)
+    _begin(client, output_id)
+    store = _checks(client).store
+    conninfo = str(settings.database_url)
+    writes = {
+        "finish": lambda: store.finish(sha256, checks_module.VERSION, OLDER_WARNING),
+        "dismiss": lambda: store.dismiss(sha256, checks_module.VERSION),
+    }
+    second = "dismiss" if first == "finish" else "finish"
+    with psycopg.connect(conninfo) as holder, ThreadPoolExecutor(2) as pool:
+        # Hold the file's rows, so both writes wait, queued in the order they started.
+        holder.execute("SELECT 1 FROM render_checks WHERE sha256 = %s FOR UPDATE", [sha256])
+        ran = [pool.submit(writes[first])]
+        _waiting_on_a_lock(conninfo, 1)
+        ran.append(pool.submit(writes[second]))
+        _waiting_on_a_lock(conninfo, 2)
+        holder.commit()
+        for each in ran:
+            each.result(timeout=10)
+
+    check = _ok(client.get(f"{CHECKS}/{output_id}"))["check"]
+    assert (check["state"], check["older_analysis"]) == ("dismissed", False)
+    assert _ok(client.get(CHECKS)) == {"checks": []}
 
 
 # --- on a blob store: the render worker measures the file ---------------------------

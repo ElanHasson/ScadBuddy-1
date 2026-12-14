@@ -529,8 +529,14 @@ runs:
   `output.deleted` and in the sweep); until one does, the notice is not listed.
 - **When it fails.** A check that raised (Temporal or the database did not answer) is
   tried again in the process (`RETRY_DELAYS`), and a row left `pending` is checked
-  again at each API start and each `bus.resync` (`RenderChecks.sweep`), which also
-  checks every output saved in the last hour that no row names. A file the analysis
+  again by the sweep (`RenderChecks.sweep`), which also checks every output saved in
+  the last hour that no row names. The sweep runs at each API start, at each
+  `bus.resync` and at each housekeeping tick (`workflows/housekeeping.py`
+  `MESH_CHECKS_SWEEP`, on both Schedules, so at least every `PRUNE_INTERVAL`; behind
+  `MESH_CHECKS_PATCH`). A process runs one sweep at a time (`sweep_soon`): a tick
+  during a sweep runs one more sweep after it. Each pass reads its rows in pages of
+  `SWEEP_LIMIT` by sha256 and checks `SWEEP_CONCURRENCY` files at a time, and the
+  missed outputs come first. A file the analysis
   cannot read, or whose run on the worker failed, is `failed` and gets no notice. A
   `failed` row is begun again by the sweep, or when its file is saved again, after
   `RETRY_FAILED_AFTER` and until it was begun `FAILED_ATTEMPTS` times
@@ -542,15 +548,20 @@ runs:
   (`RenderChecks._on_worker`).
 - **After an analysis bump (#10442).** A deploy that raises `ANALYSIS_VERSION` leaves
   each file with rows of older versions only. The sweep checks each such file again at
-  the new version (`RenderCheckStore.older_only`, by sha256, `SWEEP_LIMIT` files a page,
-  `SWEEP_CONCURRENCY` at a time), with the output its newest older row names when that
-  output still holds the file. Until the check at the new version ends with a verdict
+  the new version (`RenderCheckStore.older_only`), after its passes over the missed
+  outputs and the current version's `pending` and `failed` rows, with the output its
+  newest older row names when that output still holds the file. A re-check that fails
+  during the rollout has a row at the new version, so the `failed` pass begins it again
+  once `RETRY_FAILED_AFTER` has passed, at the next housekeeping tick, with no restart. Until the check at the new version ends with a verdict
   (`clean`, `open` or `dismissed`), the file's newest verdict of an older version is read
   in its place: it is listed when `open`, a dismissal closes it, and it reads with
   `older_analysis` true and no report, as the older analysis is not kept. A `pending` or
   `failed` check (a worker of the older build answers `version_mismatch` during a
   rollout) is no verdict, so an open notice stays listed until the new analysis gives
-  one. When the older verdict was `dismissed`, an `open` verdict at the new version is
+  one. An older row that is `pending` or `failed` is never read
+  (`RenderCheckStore.of_file`): only an older verdict reads as an older analysis. A
+  dismissal and the end of the new check lock the file's rows first and then read them,
+  so the two do not cross (`RenderCheckStore._locked`). When the older verdict was `dismissed`, an `open` verdict at the new version is
   recorded `dismissed`, unless it is worse: its most severe finding is more severe, or
   as severe and found more times (`render_checks/store.py` `worse`). Rows of older
   versions stay; the sweep's other passes (`left_pending`, `failed`) read the current
@@ -566,7 +577,8 @@ the page toasts it and a hidden tab notifies the OS, as for the other kinds. The
 report of `GET /render-checks/{output_id}` through the panel's `analysis` prop, so a
 finding is suppressed there as in the print dialog and nothing is measured again. For a
 check with `older_analysis` it says the counts are from an earlier version of the check
-and shows no panel (`MESH_CHECK_OLDER_TEXT`). Its
+and shows no panel (`MESH_CHECK_OLDER_TEXT`); a `pending` or `failed` check says only
+that. Its
 actions: "Open the print dialog" (the output's `PrintPicker`), "Turn on Repair the
 mesh" (the model's remembered choice `repair_mesh`, #10166) and "Dismiss notice".
 Tests: `components/activity/NeedsYou.test.tsx`, e2e `e2e/mesh-check.spec.ts` (phone

@@ -280,6 +280,7 @@ from scadbuddy.workflows.housekeeping import (
     LOST_NATIVE_SLICES_SWEEP,
     LOST_SLICES_SWEEP,
     MAINTENANCE_IMPORT_SWEEP,
+    MESH_CHECKS_SWEEP,
     NATIVE_COPIES_SWEEP,
     NATIVE_COPIES_TIMEOUT,
     NATIVE_SLICES_SWEEP,
@@ -1098,6 +1099,10 @@ def _housekeeping_activities(state: AppState) -> list[Callable[..., Any]]:
     async def commit_preset_versions() -> None:
         await _heartbeating(_commit_preset_versions_logged(state))
 
+    @activity.defn(name=MESH_CHECKS_SWEEP)
+    async def sweep_mesh_checks() -> None:
+        await _heartbeating(_sweep_mesh_checks(state))
+
     return [
         prune_jobs,
         sweep_assets,
@@ -1136,6 +1141,7 @@ def _housekeeping_activities(state: AppState) -> list[Callable[..., Any]]:
         warm_listings,
         end_block_tasks,
         commit_preset_versions,
+        sweep_mesh_checks,
     ]
 
 
@@ -1952,6 +1958,13 @@ async def _end_block_tasks_logged(state: AppState) -> None:
         raise
     if marked:
         logger.info("ended the tasks of ended print blocks", extra={"count": marked})
+
+
+async def _sweep_mesh_checks(state: AppState) -> None:
+    """#10442: start this process's mesh-check sweep (`RenderChecks.sweep_soon`), which
+    logs its own failure. It runs apart from the housekeeping run: one check can take as
+    long as the mesh check's own timeout."""
+    state.components.get(RENDER_CHECKS).sweep_soon()
 
 
 async def _commit_preset_versions_logged(state: AppState) -> None:

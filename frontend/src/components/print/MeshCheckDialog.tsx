@@ -55,7 +55,8 @@ export function MeshCheckDialog({ check, open, onOpenChange, onDismissed, onPrin
   )
   const pending = view.data?.check?.state === 'pending'
   const failed = view.data?.check?.state === 'failed'
-  const older = view.data?.check?.older_analysis === true
+  // Only an older verdict is served as older; a pending or failed check says that alone.
+  const older = !pending && !failed && view.data?.check?.older_analysis === true
   const remembered = choices.data?.model_choices
   const repairOn = repairSet || remembered?.repair_mesh === true
   const waits = (view.data?.check ?? check).state === 'open'

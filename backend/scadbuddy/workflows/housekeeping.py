@@ -296,6 +296,15 @@ BLOCK_TASKS_PATCH = "housekeeping-end-block-tasks"
 #: version has its commit.
 PRESET_HISTORY_SWEEP = "housekeeping_commit_preset_versions"
 PRESET_HISTORY_PATCH = "housekeeping-commit-preset-versions"
+#: #10442: start the API process's mesh-check sweep (`render_checks/checks.py`
+#: `RenderChecks.sweep_soon`), which runs apart from the run, since one check can take
+#: longer than a tick. The API sweeps at its start and on each ``bus.resync``; this is
+#: what begins a failed check again once `checks.RETRY_FAILED_AFTER` has passed, and
+#: what carries a large library's check after an analysis bump on. Last, behind its own
+#: patch; on the prune Schedule too, so it runs every `PRUNE_INTERVAL`, with the sweeps
+#: off as well. With ``render_mesh_check`` off the sweep checks nothing.
+MESH_CHECKS_SWEEP = "housekeeping_sweep_mesh_checks"
+MESH_CHECKS_PATCH = "housekeeping-sweep-mesh-checks"
 #: Today's order: settled jobs first (they hold blob refs), then what they freed.
 SWEEPS = (
     "housekeeping_prune_jobs",
@@ -335,6 +344,7 @@ SWEEPS = (
     WARM_LISTINGS_SWEEP,
     BLOCK_TASKS_SWEEP,
     PRESET_HISTORY_SWEEP,
+    MESH_CHECKS_SWEEP,
 )
 #: Every `PRUNE_INTERVAL`, whatever the sweep interval: settled jobs and request claims,
 #: which would otherwise pile up for good with the sweeps off (review 3c M1); the files
@@ -368,7 +378,9 @@ SWEEPS = (
 #: (#7234), behind `ATTEMPT_MEDIA_PATCH`: imported within the hour. And the published
 #: listings with no price (#7665), behind `WARM_LISTINGS_PATCH`. And the flow tasks of
 #: ended print blocks (#9889), behind `BLOCK_TASKS_PATCH`. And the filament preset
-#: versions git lacks (#9989), behind `PRESET_HISTORY_PATCH`.
+#: versions git lacks (#9989), behind `PRESET_HISTORY_PATCH`. And the mesh checks' sweep
+#: (#10442), behind `MESH_CHECKS_PATCH`: a failed check is begun again within the
+#: interval once its `RETRY_FAILED_AFTER` has passed.
 PRUNE_SWEEPS = (
     SWEEPS[0],
     SWEEPS[4],
@@ -391,6 +403,7 @@ PRUNE_SWEEPS = (
     WARM_LISTINGS_SWEEP,
     BLOCK_TASKS_SWEEP,
     PRESET_HISTORY_SWEEP,
+    MESH_CHECKS_SWEEP,
 )
 #: An asset sweep converges with the store over Bambuddy, at length.
 SWEEP_TIMEOUT = timedelta(minutes=30)
@@ -501,6 +514,8 @@ BLOCK_TASKS_TIMEOUT = timedelta(minutes=5)
 #: from the blob store and a git commit per version, under the write lock, whose wait is
 #: bounded by the git timeout.
 PRESET_HISTORY_TIMEOUT = timedelta(minutes=10)
+#: The mesh checks' sweep only starts the process's own (`MESH_CHECKS_SWEEP`).
+MESH_CHECKS_TIMEOUT = timedelta(minutes=1)
 #: What a run spends between its activities: workflow tasks, and a start on a busy worker.
 RUN_MARGIN = timedelta(minutes=3)
 
@@ -567,6 +582,8 @@ def sweep_timeout(sweep: str) -> timedelta:
         return BLOCK_TASKS_TIMEOUT
     if sweep == PRESET_HISTORY_SWEEP:
         return PRESET_HISTORY_TIMEOUT
+    if sweep == MESH_CHECKS_SWEEP:
+        return MESH_CHECKS_TIMEOUT
     return SWEEP_TIMEOUT
 
 
@@ -649,6 +666,8 @@ class Housekeeping:
             if sweep == BLOCK_TASKS_SWEEP and not workflow.patched(BLOCK_TASKS_PATCH):
                 continue
             if sweep == PRESET_HISTORY_SWEEP and not workflow.patched(PRESET_HISTORY_PATCH):
+                continue
+            if sweep == MESH_CHECKS_SWEEP and not workflow.patched(MESH_CHECKS_PATCH):
                 continue
             try:
                 await workflow.execute_activity(

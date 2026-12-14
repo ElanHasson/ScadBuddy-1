@@ -181,12 +181,21 @@ class RenderCheckStore:
 
     def _locked(self, conn: Connection[DictRow], sha256: str, version: str) -> list[DictRow]:
         """The file's rows that ``version`` reads, locked, in `_SHOWN` order. `finish`
-        and `dismiss` both lock them first, so each sees what the other wrote."""
+        and `dismiss` both lock them first, in one order, so each sees what the other
+        wrote. They are read again once locked: a locking read that waited sorts by the
+        values it read before the wait (the PostgreSQL manual, `SELECT`, "The Locking
+        Clause": https://www.postgresql.org/docs/current/sql-select.html#SQL-FOR-UPDATE-SHARE)."""
+        params = _params(version, sha256=sha256)
+        conn.execute(
+            f"""SELECT 1 FROM render_checks c WHERE c.sha256 = %(sha256)s AND {_READ}
+                ORDER BY c.version FOR UPDATE""",
+            params,
+        )
         return conn.execute(
             f"""SELECT c.version, c.state, c.severity, c.errors, c.warnings, c.suggestions
                 FROM render_checks c WHERE c.sha256 = %(sha256)s AND {_READ}
-                ORDER BY {_SHOWN} FOR UPDATE""",
-            _params(version, sha256=sha256),
+                ORDER BY {_SHOWN}""",
+            params,
         ).fetchall()
 
     def finish(self, sha256: str, version: str, verdict: Verdict) -> Finished | None:
@@ -242,12 +251,14 @@ class RenderCheckStore:
     def of_file(self, sha256: str, version: str, output_id: str) -> RenderCheck | None:
         """The file's check, named by ``output_id``, an output that holds the file: the
         verdict at ``version``, else the newest verdict of an older version, else the
-        row at ``version`` (pending or failed), else the newest older row."""
+        row at ``version`` (pending or failed). An older row with no verdict is never
+        read: it has no findings to show, and the sweep checks its file again."""
         with self._open().connection() as conn:
             row = conn.execute(
                 f"""SELECT {_COLUMNS} FROM render_checks c
                     JOIN outputs o ON o.output_id = %(output_id)s
                     WHERE c.sha256 = %(sha256)s AND {_READ}
+                      AND (c.version = %(version)s OR c.state = ANY(%(verdicts)s))
                     ORDER BY {_SHOWN} LIMIT 1""",
                 _params(version, sha256=sha256, output_id=output_id),
             ).fetchone()
@@ -303,33 +314,47 @@ class RenderCheckStore:
             ).fetchall()
         return len(found)
 
-    def left_pending(self, version: str, older_than: timedelta, limit: int) -> list[str]:
-        """The outputs whose check at ``version`` was begun more than ``older_than`` ago
-        and never ended: the process that ran it is gone, or Temporal did not answer."""
+    def left_pending(
+        self, version: str, older_than: timedelta, after: str, limit: int
+    ) -> list[tuple[str, str]]:
+        """One page, by sha256 after ``after``, of the files whose check at ``version``
+        was begun more than ``older_than`` ago and never ended (the process that ran it
+        is gone, or Temporal did not answer), each with the output its check names."""
         with self._open().connection() as conn:
             rows = conn.execute(
-                """SELECT output_id FROM render_checks
+                """SELECT sha256, output_id FROM render_checks
                    WHERE version = %s AND state = 'pending' AND created_at < now() - %s
-                     AND output_id IS NOT NULL
-                   ORDER BY created_at LIMIT %s""",
-                [version, older_than, limit],
+                     AND output_id IS NOT NULL AND sha256 > %s
+                   ORDER BY sha256 LIMIT %s""",
+                [version, older_than, after, limit],
             ).fetchall()
-        return [row["output_id"] for row in rows]
+        return [(row["sha256"], row["output_id"]) for row in rows]
 
-    def failed(self, version: str, older_than: timedelta, attempts: int, limit: int) -> list[str]:
-        """The outputs whose failed check at ``version`` `begin` would make pending
-        again."""
+    def failed(
+        self, version: str, older_than: timedelta, attempts: int, after: str, limit: int
+    ) -> list[tuple[str, str]]:
+        """One page, by sha256 after ``after``, of the files whose failed check at
+        ``version`` `begin` would make pending again, each with the output its check
+        names."""
         with self._open().connection() as conn:
             rows = conn.execute(
-                f"""SELECT c.output_id FROM render_checks c
+                f"""SELECT c.sha256, c.output_id FROM render_checks c
                     WHERE c.version = %s AND c.state = 'failed'
                       AND (c.attempts < %s OR {_UNCOUNTED})
                       AND c.checked_at < now() - %s AND {_RETRIED}
-                      AND c.output_id IS NOT NULL
-                    ORDER BY c.checked_at LIMIT %s""",
-                [version, attempts, list(NOT_COUNTED), older_than, list(NOT_RETRIED), limit],
+                      AND c.output_id IS NOT NULL AND c.sha256 > %s
+                    ORDER BY c.sha256 LIMIT %s""",
+                [
+                    version,
+                    attempts,
+                    list(NOT_COUNTED),
+                    older_than,
+                    list(NOT_RETRIED),
+                    after,
+                    limit,
+                ],
             ).fetchall()
-        return [row["output_id"] for row in rows]
+        return [(row["sha256"], row["output_id"]) for row in rows]
 
     def older_only(self, version: str, after: str, limit: int) -> list[tuple[str, str]]:
         """One page, by sha256 after ``after``, of the files checked at an older
