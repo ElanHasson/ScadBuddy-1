@@ -976,3 +976,20 @@ it('sets the nozzle and the preset source back with Use the new values, so the n
   await waitFor(() => expect(material).toHaveValue('ABS'))
   expect(within(form).queryByRole('button', { name: 'Use the new values' })).toBeNull()
 })
+
+it('says a saved preset was saved for an earlier spool (#9921)', async () => {
+  await withSlot(2, {
+    preset_id: 'GFA00',
+    preset_name: 'Bambu PLA Basic',
+    saved_preset: { preset_id: 'GFA17', preset_name: 'Bambu PLA Translucent', tray_info_idx: 'GFA17' },
+    saved_preset_stale: true,
+  })
+  const { user } = renderPage(<Printers />, { route: '/printers' })
+  await user.click(await swatch('AMS-A slot 3'))
+  const dialog = await screen.findByRole('dialog', { name: `AMS-A slot 3 on ${H2C_NAME}` })
+
+  expect(within(dialog).getByText(/saved the preset/)).toHaveTextContent(
+    'ScadBuddy saved the preset Bambu PLA Translucent for an earlier spool. The slot now has Bambu PLA Basic (GFA00).',
+  )
+  expect(within(dialog).getByRole('button', { name: 'Clear saved preset' })).toBeInTheDocument()
+})

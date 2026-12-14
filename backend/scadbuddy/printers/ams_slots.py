@@ -232,6 +232,9 @@ class SlotView(BaseModel):
     spool_preset_id: str | None = None
     #: The spool's preset is set and is not the slot's `preset_id`; never on a tagged slot.
     preset_mismatch: bool = False
+    #: The saved preset names another filament than the slot reports or than the linked
+    #: spool's preset (`saved_preset_stale`): it was saved for an earlier spool (#9921).
+    saved_preset_stale: bool = False
 
 
 PresetSourceKind = Literal["scadbuddy", "system"]
@@ -613,6 +616,19 @@ def slot_mismatch(slot_preset: str | None, spool_preset: str | None, *, rfid: bo
     """The spool has a preset and the slot is not set to it. A tagged slot never
     mismatches: the tag sets the slot's preset."""
     return not rfid and spool_preset is not None and spool_preset != slot_preset
+
+
+def saved_preset_stale(
+    saved: SavedSlotPreset | None, slot_preset: str | None, spool_preset: str | None
+) -> bool:
+    """The saved preset's filament id (``tray_info_idx``, else its ``preset_id``) is not
+    the one the slot reports, or not the linked spool's preset. A preset is saved only
+    when ScadBuddy configures the slot, so a spool loaded since, by tag or by hand, leaves
+    it naming the earlier spool's filament (#9921)."""
+    if saved is None:
+        return False
+    filament = saved.tray_info_idx or saved.preset_id
+    return any(known is not None and known != filament for known in (slot_preset, spool_preset))
 
 
 @dataclass(frozen=True)
