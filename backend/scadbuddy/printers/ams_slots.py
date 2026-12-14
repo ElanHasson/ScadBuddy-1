@@ -620,8 +620,8 @@ def slot_mismatch(slot_preset: str | None, spool_preset: str | None, *, rfid: bo
 
 def saved_preset_stale(saved: SavedSlotPreset | None, slot_preset: str | None) -> bool:
     """The saved preset's filament id (``tray_info_idx``, else its ``preset_id``) is not
-    the one the slot reports. A preset is saved only when ScadBuddy configures the slot,
-    so a spool loaded since, by tag or by hand, leaves it naming the earlier spool's
+    the one the slot reports. A preset is saved when ScadBuddy configures the slot or
+    through the preset route, never from the printer's report, so a spool loaded since, by tag or by hand, leaves it naming the earlier spool's
     filament (#9921). A saved preset that the slot holds is not stale, even when the
     linked spool's preset differs: `preset_mismatch` says that."""
     if saved is None or slot_preset is None:
