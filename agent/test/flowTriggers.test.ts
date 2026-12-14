@@ -6,6 +6,7 @@ import { ALL_TOOLS } from '../src/tools/index.js'
 import { NOT_A_TOOL } from '../src/tools/coverage.js'
 import type { Tool, ToolContext } from '../src/tools/registry.js'
 import { BACKEND, services } from './helpers/mcp.js'
+import eventKinds from '../src/api/eventKinds.json' with { type: 'json' }
 
 // Flow triggers (#2484, spec 2026-10-11 §12.5): making, editing or resuming a trigger and
 // attaching its standing grant set up unattended runs, so they are outward; approving or
@@ -103,9 +104,6 @@ describe('flow trigger tools (#2484)', () => {
     const event = { kind: 'order.changed', subject: { kind: 'order', id: 'o1' }, match: { status: ['accepted'] } }
     await tool('create_flow_trigger').execute({ definition_id: DEFINITION, event }, ctx())
     expect(sent).toEqual({ definition_id: DEFINITION, event, overlap: 'skip' })
-    expect(() =>
-      tool('create_flow_trigger').parse({ definition_id: DEFINITION, event: { kind: 'order.changed', match: { colour: ['red'] } } }),
-    ).toThrow()
   })
 
   it('sends a print.blocked trigger with a printer subject and a reason match', async () => {
@@ -120,13 +118,9 @@ describe('flow trigger tools (#2484)', () => {
     const event = { kind: 'print.blocked', subject: { kind: 'printer', id: printer }, match: { reason: ['plate_clear'] } }
     await tool('create_flow_trigger').execute({ definition_id: DEFINITION, event }, ctx())
     expect(sent).toEqual({ definition_id: DEFINITION, event, overlap: 'skip' })
-    // A block's end is a kind of its own, and `reason` takes only a block's reasons.
     expect(() =>
       tool('create_flow_trigger').parse({ definition_id: DEFINITION, event: { kind: 'print.unblocked', match: { reason: ['spools'] } } }),
     ).not.toThrow()
-    expect(() =>
-      tool('create_flow_trigger').parse({ definition_id: DEFINITION, event: { kind: 'print.blocked', match: { reason: ['jammed'] } } }),
-    ).toThrow()
   })
 
   it('refuses fields the routes do not take', () => {
@@ -143,5 +137,44 @@ describe('flow trigger tools (#2484)', () => {
         grant: { expires_at: '2026-11-01T00:00:00Z', rules: [], status: 'approved' },
       }),
     ).toThrow()
+  })
+})
+
+describe('flow trigger event kinds come from the catalog', () => {
+  const parse = (event: unknown) => tool('create_flow_trigger').parse({ definition_id: DEFINITION, event })
+
+  it('accepts spool.changed with a subject and a match on event_kind', () => {
+    expect(() => parse({ kind: 'spool.changed', subject: { kind: 'spool', id: 'sp-1' }, match: { event_kind: ['loaded'] } })).not.toThrow()
+  })
+
+  it('refuses an unknown kind', () => {
+    expect(() => parse({ kind: 'nope' })).toThrow()
+  })
+
+  it('accepts every kind of the catalog, with each of its subject kinds', () => {
+    for (const e of eventKinds) {
+      // The server enforces requires_match; the tool schema only checks shape.
+      expect(() => parse({ kind: e.kind })).not.toThrow()
+      for (const subject of e.subjects) expect(() => parse({ kind: e.kind, subject: { kind: subject, id: 'x1' } })).not.toThrow()
+    }
+  })
+
+  it("names bus_event() in register_flow's description", () => {
+    expect(tool('register_flow').description).toContain('bus_event()')
+    expect(tool('register_flow').description).toContain('event_kind')
+  })
+
+  it('builds the kind, subject and match descriptions from the catalog', () => {
+    const event = tool('create_flow_trigger').shape.event as unknown as {
+      unwrap(): { shape: Record<'kind' | 'subject' | 'match', { description?: string }> }
+    }
+    const { kind, subject, match } = event.unwrap().shape
+    for (const e of eventKinds) {
+      for (const text of [kind.description, subject.description, match.description]) expect(text).toContain(`\`${e.kind}\``)
+    }
+    const spool = eventKinds.find((e) => e.kind === 'spool.changed')
+    expect(spool?.requires_match).toContain('event_kind')
+    expect(match.description).toMatch(/`spool\.changed`: .*`event_kind`.* required/)
+    expect(subject.description).toMatch(/`spool\.changed`: .*`spool`/)
   })
 })
