@@ -10,8 +10,8 @@ require (
 	go.opentelemetry.io/otel/sdk v1.48.0
 	go.opentelemetry.io/otel/sdk/metric v1.48.0
 	go.opentelemetry.io/otel/trace v1.48.0
-	go.temporal.io/api v1.64.4
-	go.temporal.io/sdk v1.52.0
+	go.temporal.io/api v1.64.5
+	go.temporal.io/sdk v1.53.0
 	go.temporal.io/sdk/contrib/opentelemetry v0.9.0
 	go.yaml.in/yaml/v3 v3.0.6
 	golang.org/x/image v0.48.0
