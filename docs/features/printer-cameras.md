@@ -61,14 +61,20 @@ flowchart LR
 - **Three relays, one leader (#8717).** Three relay pods run, and each printer still has one
   camera client. Every `LEASE_TICK` (`backend/scadbuddy/camera/relay.py`) each relay asks core's `POST
   /api/v1/internal/crud/camera-relay/lease` (`tools/go/core/internal/camerarelay`, table
-  `camera_relay_leases`, 20 s from the database's clock) with its pod name and pod IP
-  (`Leadership`). Only the relay that holds it does everything above. Each other relay is a
-  standby: it reads no printer and no code, reports nothing and exports no per-printer series.
+  `camera_relay_leases`, `LeaseSeconds` from the database's clock) with its pod name and pod IP
+  (`Leadership`). Each answer says how long the lease has left (`expires_in`). A standby's
+  call is a read, and so is the leader's while its lease has `RenewBelow` or more left, so the
+  lease costs one commit every `LeaseSeconds - RenewBelow` seconds (#10482). Only the relay
+  that holds it does everything above. Each other relay is a standby: it reads no printer and no code, reports nothing and exports no per-printer series.
   It puts one MediaMTX path, the regex `STANDBY_PATH` (every printer id), whose source is
   `rtsp://<read user>@<leader IP>:8554/$G1`, on demand. So a reader that the relay Service
-  sends to a standby gets the leader's stream. A leader whose last answered lease call was
-  sent 15 s ago (`LEAD_FOR`), or that the answer says lost the lease, deletes its printer
-  paths before it does anything else. The same deadline cuts its start as leader
+  sends to a standby gets the leader's stream. A leader past its lead's deadline, or that the
+  answer says lost the lease, deletes its printer paths before it does anything else. The
+  deadline is `LEAD_MARGIN` before the lease's end that its last held answer gives: that
+  call's send plus its `expires_in`. Core counts `expires_in` from its transaction, which
+  starts after the send, so the leader stops before another relay can take the lease. An
+  answer that comes late still counts from its send; a failed renew is asked again after
+  `RENEW_RETRY`. The same deadline cuts its start as leader
   (`Relay.lead`), so a reconcile that holds the relay's lock while it waits on the API cannot
   keep a pull past the lease. On SIGTERM it deletes them, then releases the lease; when the
   delete fails, it keeps the lease until the lease runs out.
@@ -79,10 +85,13 @@ flowchart LR
 - **A silent source (#8081).** The H2C can keep its RTSPS session open and send no media.
   MediaMTX then keeps the path `ready`, and its `readTimeout` does not close it: on
   2026-11-26 and 2026-11-27 the path's `bytesReceived` stayed flat for hours while the relay
-  reported `pulling`. Every 5 s the relay reads each ready path's `bytesReceived` from
-  MediaMTX's runtime list (`Relay.check_silence`). When it has not changed for 30 s, the relay
-  restarts the pull, as `camera.reconnect` does. While the source stays silent, the wait
-  doubles after each restart, up to 5 min, and goes back to 30 s once bytes come.
+  reported `pulling`. The H2C's session can also go silent when another RTSPS client of the
+  printer disconnects (#10491). Every `SILENT_TICK` the relay reads each ready path's
+  `bytesReceived` from MediaMTX's runtime list (`Relay.check_silence`). When it has not
+  changed for `SILENT_SECONDS`, the relay restarts the pull, as `camera.reconnect` does. The
+  camera sends a key frame about every second, so a few seconds with no byte is a silent
+  source. While the source stays silent, the wait doubles after each restart, up to
+  `SILENT_MAX`, and goes back to `SILENT_SECONDS` once bytes come.
 - **The recorders** (`python -m scadbuddy.camera.recorder`, `camera/recorder.py`) run as three
   pods (eh-homelab/clusters `applications/scadbuddy-camera/camera-recorder.yaml`). Each MediaMTX reads every recorded printer from the relay with the read user and
   writes fMP4 segments under `/segments`. MediaMTX's `runOnRecordSegmentComplete` hook calls
@@ -447,12 +456,20 @@ Its video is the camera footage of its time range; no bytes are copied.
 - No retention: nothing is deleted until phase 5.
 - A restart of the relay that leads moves the lease (#8717): a short gap in every printer's
   recording, the standby's next lease call (within `relay.py` `LEASE_TICK`) plus the printer's RTSPS reconnect, not
-  measured on prod. A leader that crashes keeps the lease for its 20 s. Readers on the
+  measured on prod. A leader that crashes keeps the lease until it runs out, up to
+  `camerarelay.LeaseSeconds`, and no relay pulls meanwhile. Readers on the
   stopped pod reconnect through the Service. The relay's image is still not rolled with
   ScadBuddy's releases: its pin
   moves by hand, in a reviewed clusters PR, only when the relay's code or MediaMTX changes
   (spec §6.1). `deploy.reusable.yml` moves the recorders' and the edge's pins with each build
-  (#7997), and never the relay's.
+  (#7997), and never the relay's. So a merged relay fix is not on prod until someone moves
+  that pin: on 2026-12-14 prod still ran the relay of 2026-11-28 (`sha-0a34f64`, read with
+  `kubectl -n bambuddy get deploy scadbuddy-camera-relay`), without #9088 and #9145, and its
+  leader dropped every pull when two lease calls ran into its 5 s cut (#10482).
+- A leader keeps pulling while core's lease calls fail or answer late, until `LEAD_MARGIN`
+  before the end of the lease of its last held answer (`camerarelay.LeaseSeconds` less
+  `LEAD_MARGIN` after a renew that wrote). An API that answers no lease call for longer than
+  that still moves the lease and drops every pull.
 - Deployment lives in eh-homelab/clusters (`applications/scadbuddy-camera/`). Each edge
   pod has its own LoadBalancer Service for UDP 8189 on a LAN address (`camera-edge.yaml`),
   so WebRTC media reaches only browsers on the LAN (measured from the dev host, "Measured
