@@ -1962,9 +1962,13 @@ async def _end_block_tasks_logged(state: AppState) -> None:
 
 async def _sweep_mesh_checks(state: AppState) -> None:
     """#10442: start this process's mesh-check sweep (`RenderChecks.sweep_soon`), which
-    logs its own failure. It runs apart from the housekeeping run: one check can take as
-    long as the mesh check's own timeout."""
-    state.components.get(RENDER_CHECKS).sweep_soon()
+    logs its own failure, and return. The sweep runs apart from the housekeeping run: one
+    check can take as long as the mesh check's own timeout."""
+    try:
+        state.components.get(RENDER_CHECKS).sweep_soon()
+    except Exception:
+        logger.exception("could not start the mesh checks' sweep")
+        raise
 
 
 async def _commit_preset_versions_logged(state: AppState) -> None:
