@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import os
 import time
@@ -113,16 +114,27 @@ def _notices(events: Recorded, expected: int | None = None) -> int:
     return count()
 
 
-def _part_off_the_bed(path: Path) -> None:
-    """Two parts: one on the bed and one that starts 3 mm above it (SB1005, a warning)."""
-    on_bed = trimesh.creation.box(extents=(10, 10, 5))
-    above = trimesh.creation.box(extents=(10, 10, 5))
-    above.apply_translation((20, 0, 3))
-    write_bambu_3mf(
-        [ColourPart(1, "Color 1", "#FF0000", on_bed), ColourPart(2, "Color 2", "#00FF00", above)],
-        path,
-        thumbnails=None,
-    )
+def _off_the_bed(lift: float) -> Any:
+    """A writer of two parts: one on the bed and one that starts ``lift`` mm above it
+    (SB1005, a warning). Each ``lift`` gives a file of its own."""
+
+    def write(path: Path) -> None:
+        on_bed = trimesh.creation.box(extents=(10, 10, 5))
+        above = trimesh.creation.box(extents=(10, 10, 5))
+        above.apply_translation((20, 0, lift))
+        write_bambu_3mf(
+            [
+                ColourPart(1, "Color 1", "#FF0000", on_bed),
+                ColourPart(2, "Color 2", "#00FF00", above),
+            ],
+            path,
+            thumbnails=None,
+        )
+
+    return write
+
+
+_part_off_the_bed = _off_the_bed(3)
 
 
 def _unchecked_output(client: TestClient, model: str, write: Any) -> str:
@@ -387,6 +399,163 @@ def test_the_sweep_checks_every_output_it_missed(
     assert client.portal is not None
     client.portal.call(_checks(client).sweep)
     assert [_ended(client, each)["check"]["state"] for each in missed] == ["open", "open"]
+
+
+# --- after an analysis bump (#10442) -------------------------------------------------
+
+#: The analysis version before a bump.
+OLDER = str(int(checks_module.VERSION) - 1)
+
+
+def _older_verdict(client: TestClient, output_id: str, verdict: Verdict) -> str:
+    """The output's file as a deploy that raised `ANALYSIS_VERSION` leaves it: one
+    check, ended at the older version, and none at this one. Its sha256."""
+    state = getattr(client.app.state, STATE_ATTR)  # type: ignore[attr-defined]
+    sha256: str = state.outputs.model_sha(output_id)
+    store = _checks(client).store
+    store.begin(sha256, OLDER, output_id, retry_after=timedelta(0), attempts=1)
+    assert store.finish(sha256, OLDER, verdict)
+    return sha256
+
+
+OLDER_ERRORS = Verdict(state="open", severity="error", errors=2, suggestions=3)
+OLDER_WARNING = Verdict(state="open", severity="warning", warnings=1)
+
+
+def test_after_an_analysis_bump_the_sweep_checks_each_file_again(
+    client: TestClient, model: str, events: Recorded
+) -> None:
+    """Two replicas sweep at once: the file is checked once and announced once."""
+    output_id = _unchecked_output(client, model, _part_off_the_bed)
+    _older_verdict(client, output_id, OLDER_ERRORS)
+    [listed] = _ok(client.get(CHECKS))["checks"]
+    assert (listed["output_id"], listed["errors"], listed["older_analysis"]) == (
+        output_id,
+        2,
+        True,
+    )
+    view = _ok(client.get(f"{CHECKS}/{output_id}"))
+    assert (view["check"]["state"], view["check"]["older_analysis"]) == ("open", True)
+    assert view["report"] is None, "the older analysis is not kept"
+
+    checks = _checks(client)
+
+    async def two_replicas() -> None:
+        await asyncio.gather(checks.sweep(), checks.sweep())
+
+    assert client.portal is not None
+    client.portal.call(two_replicas)
+    view = _ok(client.get(f"{CHECKS}/{output_id}"))
+    check = view["check"]
+    assert (check["state"], check["older_analysis"], check["errors"], check["warnings"]) == (
+        "open",
+        False,
+        0,
+        1,
+    )
+    assert "SB1005" in {row["id"] for row in view["report"]["diagnostics"]}
+    [listed] = _ok(client.get(CHECKS))["checks"]
+    assert (listed["older_analysis"], listed["warnings"]) == (False, 1)
+    assert _notices(events, 1) == 1
+    time.sleep(0.2)
+    assert _notices(events) == 1, "one replica ends the check"
+
+
+def test_an_older_notice_stays_until_the_new_analysis_gives_a_verdict(
+    client: TestClient, model: str
+) -> None:
+    """A check at this version that runs, or that failed (a worker of the older build
+    answered), is no verdict: the older one is still shown."""
+    output_id = _unchecked_output(client, model, _part_off_the_bed)
+    sha256 = _older_verdict(client, output_id, OLDER_ERRORS)
+    _begin(client, output_id)
+    assert [row["older_analysis"] for row in _ok(client.get(CHECKS))["checks"]] == [True]
+
+    mismatch = Verdict(state="failed", detail=checks_module.VERSION_MISMATCH)
+    assert _checks(client).store.finish(sha256, checks_module.VERSION, mismatch)
+    assert [row["errors"] for row in _ok(client.get(CHECKS))["checks"]] == [2]
+    check = _ok(client.get(f"{CHECKS}/{output_id}"))["check"]
+    assert (check["state"], check["older_analysis"], check["errors"]) == ("open", True, 2)
+
+
+def test_a_notice_dismissed_at_an_older_analysis_stays_dismissed(
+    client: TestClient, model: str, events: Recorded
+) -> None:
+    """The notice shown from the older analysis is the one dismissed, and the new
+    analysis, which finds nothing worse, does not ask again."""
+    output_id = _unchecked_output(client, model, _part_off_the_bed)
+    _older_verdict(client, output_id, OLDER_WARNING)
+    assert _ok(client.post(f"{CHECKS}/{output_id}/dismiss")) == {"dismissed": True}
+    assert _ok(client.get(CHECKS)) == {"checks": []}
+    assert _notices(events, 1) == 1
+
+    assert client.portal is not None
+    client.portal.call(_checks(client).sweep)
+    check = _ok(client.get(f"{CHECKS}/{output_id}"))["check"]
+    assert (check["state"], check["older_analysis"], check["warnings"]) == (
+        "dismissed",
+        False,
+        1,
+    )
+    assert _ok(client.get(CHECKS)) == {"checks": []}
+    time.sleep(0.2)
+    assert _notices(events) == 1
+
+
+def test_a_worse_finding_reopens_a_notice_dismissed_at_an_older_analysis(
+    client: TestClient, model: str, events: Recorded
+) -> None:
+    output_id = _unchecked_output(client, model, _part_off_the_bed)
+    _older_verdict(client, output_id, Verdict(state="open", severity="info", suggestions=1))
+    assert _ok(client.post(f"{CHECKS}/{output_id}/dismiss")) == {"dismissed": True}
+
+    assert client.portal is not None
+    client.portal.call(_checks(client).sweep)
+    check = _ok(client.get(f"{CHECKS}/{output_id}"))["check"]
+    assert (check["state"], check["severity"], check["older_analysis"]) == (
+        "open",
+        "warning",
+        False,
+    )
+    assert [row["output_id"] for row in _ok(client.get(CHECKS))["checks"]] == [output_id]
+    assert _notices(events, 2) == 2, "the dismissal, then the new notice"
+
+
+def test_the_sweep_checks_every_file_of_an_older_analysis_page_by_page(
+    client: TestClient, model: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outputs = [_unchecked_output(client, model, _off_the_bed(lift)) for lift in (3, 4, 5)]
+    for output_id in outputs:
+        _older_verdict(client, output_id, OLDER_ERRORS)
+
+    monkeypatch.setattr(checks_module, "SWEEP_LIMIT", 1)
+    assert client.portal is not None
+    client.portal.call(_checks(client).sweep)
+    checks = [_ok(client.get(f"{CHECKS}/{each}"))["check"] for each in outputs]
+    assert [(row["state"], row["older_analysis"]) for row in checks] == [("open", False)] * 3
+
+
+def test_a_check_of_an_older_analysis_left_pending_takes_no_place_of_this_ones(
+    client: TestClient, model: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A row of the older version that was left pending or failed is not run again as
+    one: its file is checked again at this version."""
+    older = _unchecked_output(client, model, _off_the_bed(3))
+    state = getattr(client.app.state, STATE_ATTR)  # type: ignore[attr-defined]
+    _checks(client).store.begin(
+        state.outputs.model_sha(older), OLDER, older, retry_after=timedelta(0), attempts=1
+    )
+    time.sleep(0.05)
+    current = _unchecked_output(client, model, _off_the_bed(4))
+    _begin(client, current)
+
+    monkeypatch.setattr(checks_module, "LEFT_PENDING", timedelta(0))
+    monkeypatch.setattr(checks_module, "SWEEP_LIMIT", 1)
+    assert client.portal is not None
+    client.portal.call(_checks(client).sweep)
+    for output_id in (older, current):
+        check = _ok(client.get(f"{CHECKS}/{output_id}"))["check"]
+        assert (check["state"], check["older_analysis"]) == ("open", False), output_id
 
 
 # --- on a blob store: the render worker measures the file ---------------------------

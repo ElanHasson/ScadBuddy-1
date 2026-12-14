@@ -521,9 +521,9 @@ runs:
   version (`render_checks/store.py`): `pending`, then `clean`, `open`, `dismissed` or
   `failed`. A row is `open` when a finding is at or above the setting
   `render_mesh_check_severity` (`warning` by default). Only the write that ends a
-  pending row announces it (`needs_you.changed` of source `mesh_checks`, realtime
-  topic `needs-you:mesh_checks`), so one file gives one notice, on any number of API
-  replicas and after any number of checks. The row names an output that holds the
+  pending row announces it, when it changes the notices listed (`needs_you.changed`
+  of source `mesh_checks`, realtime topic `needs-you:mesh_checks`), so one file gives
+  one notice, on any number of API replicas and after any number of checks. The row names an output that holds the
   file, which the notice opens. When that output is deleted the row stays, and the
   oldest other output of the same file takes it (`RenderCheckStore.adopt`, on
   `output.deleted` and in the sweep); until one does, the notice is not listed.
@@ -540,6 +540,22 @@ runs:
   many times it was begun (`render_checks/store.py` `NOT_COUNTED`), and the
   next attempt starts a new run and does not read the old answer
   (`RenderChecks._on_worker`).
+- **After an analysis bump (#10442).** A deploy that raises `ANALYSIS_VERSION` leaves
+  each file with rows of older versions only. The sweep checks each such file again at
+  the new version (`RenderCheckStore.older_only`, by sha256, `SWEEP_LIMIT` files a page,
+  `SWEEP_CONCURRENCY` at a time), with the output its newest older row names when that
+  output still holds the file. Until the check at the new version ends with a verdict
+  (`clean`, `open` or `dismissed`), the file's newest verdict of an older version is read
+  in its place: it is listed when `open`, a dismissal closes it, and it reads with
+  `older_analysis` true and no report, as the older analysis is not kept. A `pending` or
+  `failed` check (a worker of the older build answers `version_mismatch` during a
+  rollout) is no verdict, so an open notice stays listed until the new analysis gives
+  one. When the older verdict was `dismissed`, an `open` verdict at the new version is
+  recorded `dismissed`, unless it is worse: its most severe finding is more severe, or
+  as severe and found more times (`render_checks/store.py` `worse`). Rows of older
+  versions stay; the sweep's other passes (`left_pending`, `failed`) read the current
+  version's rows only. Tests: `tests/api/test_render_checks.py`, the tests after
+  "after an analysis bump".
 
 **The notice.** The frontend reads `GET /render-checks` as one more "Needs you" source
 (`frontend/src/lib/meshChecks.ts` `useMeshChecks`, on the realtime topic
@@ -548,7 +564,9 @@ the page toasts it and a hidden tab notifies the OS, as for the other kinds. The
 "Show findings…" opens `components/print/MeshCheckDialog.tsx`, a dialog the shell owns
 (`useMeshCheckDialog`). It shows the print dialog's own `AnalyzerPanel`, fed the stored
 report of `GET /render-checks/{output_id}` through the panel's `analysis` prop, so a
-finding is suppressed there as in the print dialog and nothing is measured again. Its
+finding is suppressed there as in the print dialog and nothing is measured again. For a
+check with `older_analysis` it says the counts are from an earlier version of the check
+and shows no panel (`MESH_CHECK_OLDER_TEXT`). Its
 actions: "Open the print dialog" (the output's `PrintPicker`), "Turn on Repair the
 mesh" (the model's remembered choice `repair_mesh`, #10166) and "Dismiss notice".
 Tests: `components/activity/NeedsYou.test.tsx`, e2e `e2e/mesh-check.spec.ts` (phone
@@ -567,7 +585,8 @@ analysis, the decisions' scopes and the print dialog are all keyed by a saved ou
 
 **The assistant.** The agent's `get_output` and `render_model` (with `save_output`)
 answer the check as `mesh_check` (`agent/src/tools/meshChecks.ts` `meshCheckOf`): the
-state, `pending` while the check runs, and the findings of the kept analysis. A check
+state, `pending` while the check runs, `older_analysis` with a note for a check of an
+older analysis version, and the findings of the kept analysis. A check
 that cannot be read is said there and does not fail the tool. `get_render_job` says that
 a finished job is checked once it is saved. `list_mesh_checks` lists the notices that
 wait and `dismiss_mesh_check` closes one (`agent/test/meshChecks.test.ts`).
