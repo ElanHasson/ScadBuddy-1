@@ -1,4 +1,4 @@
-import { API_BASE, request } from './client'
+import { API_BASE, request, requestWithStatus } from './client'
 
 /**
  * #7329 — print recordings: each job a printer's LAN report showed, whoever started it, and
@@ -72,6 +72,49 @@ export function produceVideo(id: string, bounds: { from?: string; to?: string } 
   return request<PrintRecording>(`/prints/recordings/${seg(id)}/video`, {
     method: 'POST',
     body: JSON.stringify(bounds),
+  })
+}
+
+/** The video file's download: a presigned GET served as an attachment. */
+export type VideoDownload = { url: string; expires_at: string; bytes: number; filename: string }
+
+/** The pause between two asks while the recorders make the file (a test shortens it). */
+export const exportFollow = { intervalMs: 3000, maxWaitMs: 3 * 3600_000 }
+
+/**
+ * #10490 — the video as one MP4. The recorders copy its segments into one file once
+ * (`POST …/video.mp4`, `tools/go/core/internal/printrecordings/export.go`); each ask waits
+ * on the server, then answers 202 while the file is made, so this asks again until it is.
+ */
+export async function videoDownload(
+  id: string,
+  { signal, now = Date.now }: { signal?: AbortSignal; now?: () => number } = {},
+): Promise<VideoDownload> {
+  const until = now() + exportFollow.maxWaitMs
+  for (;;) {
+    const answer = await requestWithStatus<VideoDownload | { status: 'building' }>(
+      `/prints/recordings/${seg(id)}/video.mp4`,
+      { method: 'POST', signal },
+    )
+    if (answer.status !== 202) return answer.body as VideoDownload
+    if (now() > until) throw new Error('The video file took too long to make. Try again.')
+    await pause(exportFollow.intervalMs, signal)
+  }
+}
+
+/** A wait that an abort ends at once, with the signal's reason. */
+function pause(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    signal?.throwIfAborted()
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', stop)
+      resolve()
+    }, ms)
+    const stop = () => {
+      clearTimeout(timer)
+      reject(signal?.reason)
+    }
+    signal?.addEventListener('abort', stop, { once: true })
   })
 }
 
