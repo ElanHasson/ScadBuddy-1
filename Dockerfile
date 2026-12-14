@@ -542,8 +542,9 @@ RUN cargo build --release --locked -p scadbuddy-slicer
 # opens that PR when a newer stable release exists (#8325), taking the sha256 from the
 # `digest` GitHub lists for the asset, or from a download when there is none. For
 # v02.09.02.62 the digest equals `curl -sL <asset URL> | sha256sum` (measured
-# 2026-11-27). The AppImage was named `BambuStudio_ubuntu24.04-…` up to v02.08.02.61
-# and `BambuStudio_ubu24-…` from v02.09.01.70.
+# 2026-11-27). The AppImage was named `BambuStudio_ubuntu24.04-…` up to v02.08.02.61,
+# `BambuStudio_ubu24-…` from v02.09.01.70 to v02.09.02.62, and
+# `BambuStudio_ubuntu24.04-…` again at v02.09.02.65.
 # Upstream publishes no arm64 AppImage, so this stage always takes the amd64 one,
 # whatever TARGETARCH is: the profiles are JSON and serve every app image, and only
 # `slicer`, which runs the CLI, refuses another architecture.
