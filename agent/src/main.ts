@@ -1359,7 +1359,7 @@ const server = serve({ fetch: (app ?? health!).fetch, hostname: '0.0.0.0', port:
 })
 
 // Drain the listener first (bounded, see shutdown.ts), then the last publishes,
-// then exit: non-zero when the drain timed out and requests were cut.
+// then exit: non-zero when the drain timed out and requests were cut, or when a failed worker stopped the service (shutdown.ts exitCode).
 let stopping: Promise<void> | undefined
 for (const signal of ['SIGTERM', 'SIGINT'] as const) {
   process.once(signal, () => void stopOnce())
