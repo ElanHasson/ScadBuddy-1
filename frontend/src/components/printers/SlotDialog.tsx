@@ -56,7 +56,7 @@ import { cn } from '@/lib/utils'
  * A slot with an RFID tag (`rfid`) shows the tag's values and offers no way to set it. A slot
  * whose preset is not its linked spool's (`preset_mismatch`) says so and offers "Use the spool's
  * preset", which sends the configure with the spool alone. A saved preset that names another
- * filament than the slot or its spool (`saved_preset_stale`, #9921) is called out as an earlier
+ * filament than the slot (`saved_preset_stale`, #9921) is called out as an earlier
  * spool's, with "Clear saved preset" below. `SlotActions` holds the slot's
  * commands (Load, Unload, Read the tag again, Reset) below the ways.
  */
@@ -158,7 +158,7 @@ function viewWith(
                     nozzle_temp_min: sent.nozzle_temp_min,
                     nozzle_temp_max: sent.nozzle_temp_max,
                     saved_preset: saved,
-                    // The next read also compares it with the spool's preset (#9921).
+                    // As the next read: stale when it is not the slot's preset (#9921).
                     saved_preset_stale: saved != null && (saved.tray_info_idx || saved.preset_id) !== sent.preset_id,
                     ...(sent.spool_id != null && sent.spool_id !== slot.spool_id
                       ? // Another spool: the next read says which spool the slot holds and whether its preset matches.
