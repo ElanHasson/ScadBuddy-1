@@ -1,9 +1,12 @@
 """The `TransferUrl`s the slicer worker downloads its input and uploads its output by
 (plan 2026-10-16-native-slicer-rust-worker Task 10, Ruling C3). The worker holds no
 store credentials: a GET is S3's presigned URL of the object on `store_backend` s3, and
-the internal blob route (`api/internal_blobs.py`) on any other backend; every PUT is
-the internal route's, to a pending key the API stores the body under and records in
-`transfer_puts`. A URL's header carries a bearer token: never log one.
+the internal blob route (`api/internal_blobs.py`) on any other backend. The sliced 3MF's
+PUT is S3's presigned URL of a staging object on `store_backend` s3 (`mint_output_put`,
+#4231), which the record step checks and stores (`finish_put`), so its bytes never pass
+through the API; every other PUT is the internal route's, to a pending key the API
+stores the body under. Both record what the key was stored as in `transfer_puts`. A
+URL's header or query carries a bearer credential: never log one.
 
 The print worker's LAN print reads a native slice's sliced 3MF by a GET URL the API mints
 for it (`POST /api/v1/internal/crud/print/transfer-urls`, #5298 Task 32): always the
@@ -15,6 +18,10 @@ use (#6122; the route's module docstring says why)."""
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
+import logging
+import secrets
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -27,8 +34,10 @@ from pydantic import BaseModel, ConfigDict
 from scadbuddy.slicing.models import TransferUrl
 from scadbuddy.slicing.transfer_token import Method, TransferToken, sign
 from scadbuddy.store.content import ContentStore
-from scadbuddy.store.content_models import BlobKind, BlobMissingError
-from scadbuddy.store.s3 import S3ContentBackend
+from scadbuddy.store.content_models import BlobKind, BlobMissingError, content_index_key
+from scadbuddy.store.s3 import STAGED_PUT_HEADERS, S3ContentBackend, staging_key
+
+logger = logging.getLogger(__name__)
 
 TRANSFER_TTL = timedelta(hours=2)
 #: How long the print worker's read URL is good for: one read, started at once.
@@ -58,6 +67,8 @@ PENDING_PREFIX = "pending-"
 #: A pending key the internal PUT route stores as a sealed workspace file of the agent's
 #: (`workspace-<sha256>`, kind ``workspace``, #4789), not as a slice.
 WORKSPACE_PENDING_PREFIX = f"{PENDING_PREFIX}workspace-"
+#: The type signed into the sliced 3MF's presigned PUT, which the worker sends.
+SLICED_MEDIA_TYPE = "model/3mf"
 
 
 class TransferUnavailableError(RuntimeError):
@@ -75,6 +86,9 @@ class PendingPut(BaseModel):
 
     url: TransferUrl
     pending_key: str
+    #: ``pending_key`` is an S3 staging object the URL PUTs to directly
+    #: (`Transfers.mint_output_put`), not a key of the internal route.
+    staged: bool = False
 
 
 class TransferPut(BaseModel):
@@ -194,7 +208,29 @@ class Transfers:
         pending_key = f"{prefix}{uuid.uuid4().hex}"
         return PendingPut(url=self._internal("PUT", pending_key), pending_key=pending_key)
 
-    async def finish_put(self, put: PendingPut, *, sha256: str, size: int) -> str:
+    async def mint_output_put(self) -> PendingPut:
+        """The PUT of the slicer's output: on `store_backend` s3 a presigned PUT of a new
+        staging object, with no length signed (the worker knows it only once it has
+        sliced), good for `TRANSFER_TTL`; on any other backend `mint_put`'s."""
+        backend = self.content.backend
+        if not isinstance(backend, S3ContentBackend):
+            return self.mint_put()
+        key = staging_key(backend.settings.prefix, uuid.uuid4().hex)
+        # As `mint_get`: read before the presign, floored, never later than the real expiry.
+        expires_at = (self.now() + TRANSFER_TTL).replace(microsecond=0)
+        url = await backend.presign_put(
+            key, size=None, media_type=SLICED_MEDIA_TYPE, expires=TRANSFER_TTL
+        )
+        headers = {"Content-Type": SLICED_MEDIA_TYPE, **STAGED_PUT_HEADERS}
+        return PendingPut(
+            url=TransferUrl(url=url, headers=headers, expires_at=expires_at),
+            pending_key=key,
+            staged=True,
+        )
+
+    async def finish_put(
+        self, put: PendingPut, *, sha256: str, size: int, max_size: int | None = None
+    ) -> str:
         """The key the PUT to ``put`` was stored under, once the worker's reported
         sha256 and size are the ones the route stored and the key is stored still (the
         `slice` kind is swept, and nothing holds it until the caller's `BlobRefs.add`).
@@ -204,7 +240,13 @@ class Transfers:
         ``sliced_3mf`` PUT: the worker's ``slicedata`` PUT is never finished, so never
         marked. Inputs and outputs of the same bytes share one key, so an output PUT of an
         input's bytes marks that input; only a compromised slicer worker could send one,
-        and it already holds those bytes (accepted)."""
+        and it already holds those bytes (accepted).
+
+        A staged PUT (`mint_output_put`) is stored first, unless `transfer_puts` records
+        it already (a retried record): `_adopt_staged`, which refuses an object past
+        ``max_size``."""
+        if put.staged and await asyncio.to_thread(self.puts.get, put.pending_key) is None:
+            await self._adopt_staged(put.pending_key, sha256=sha256, size=size, max_size=max_size)
         key = await self.finish_pending(put.pending_key, sha256=sha256, size=size)
         await asyncio.to_thread(
             self.content.index.mark,
@@ -214,6 +256,60 @@ class Transfers:
             **SLICED_OUTPUT_META,
         )
         return key
+
+    async def _adopt_staged(
+        self, staged: str, *, sha256: str, size: int, max_size: int | None
+    ) -> None:
+        """The staging object ``staged`` stored as the ``slice`` blob of ``sha256`` and
+        ``size`` and recorded in `transfer_puts`, or `TransferRecordError`. The worker's
+        report is not trusted: the object is first copied, server side, to a frozen key
+        no URL names (`freeze_staged`), so a PUT after the check cannot change what is
+        stored; its size is the store's and its SHA-256 the copy's checksum, or, from a
+        store that answers none, the frozen copy's bytes hashed as they stream in. Only
+        then is it copied to its content key (`S3ContentBackend.copy_staged`) and
+        indexed (`ContentStore.adopt`). Both staging objects are deleted after, whatever
+        the outcome (best effort: `sweep_staged` takes one left behind)."""
+        backend = self.content.backend
+        if not isinstance(backend, S3ContentBackend):
+            raise TransferRecordError(f"{staged} is a staging object, and the store is not S3")
+        frozen_key = f"{staged}.{secrets.token_hex(8)}.frozen"
+        try:
+            held = await backend.staged_size(staged)
+            if held is None:
+                raise TransferRecordError(f"nothing was PUT to {staged}")
+            if max_size is not None and held > max_size:
+                raise TransferRecordError(f"{staged} holds {held} bytes, past {max_size}")
+            frozen = await backend.freeze_staged(staged, frozen_key)
+            if frozen is None:
+                raise TransferRecordError(f"nothing was PUT to {staged}")
+            found = _hex(frozen.sha256) or await backend.staged_sha256(frozen_key)
+            if frozen.size != size or found != sha256:
+                raise TransferRecordError(
+                    f"{staged} was PUT as {frozen.size} bytes of sha256 {found},"
+                    f" not {size} bytes of {sha256}"
+                )
+            await self.content.adopt(
+                SLICE_KIND,
+                sha256=sha256,
+                size=size,
+                slug=None,
+                place=lambda: backend.copy_staged(frozen_key, SLICE_KIND, sha256),
+            )
+            await asyncio.to_thread(
+                self.puts.record,
+                staged,
+                key=content_index_key(SLICE_KIND, sha256),
+                sha256=sha256,
+                size=size,
+            )
+        finally:
+            for key in (frozen_key, staged):
+                try:
+                    await backend.remove_staged(key)
+                except Exception:
+                    logger.warning(
+                        "could not delete a sliced output's staging object", exc_info=True
+                    )
 
     async def finish_pending(self, pending_key: str, *, sha256: str, size: int) -> str:
         """`finish_put` by the pending key alone (the agent's workspace files, #4789)."""
@@ -228,3 +324,15 @@ class Transfers:
         if await self.content.stat(row.key) is None:
             raise TransferRecordError(f"{pending_key}'s {row.key} is no longer stored")
         return row.key
+
+
+def _hex(checksum: str | None) -> str | None:
+    """S3's base64 ``ChecksumSHA256`` as hex; None for none, or for one that is not a
+    SHA-256 (its bytes then decide)."""
+    if checksum is None:
+        return None
+    try:
+        raw = base64.b64decode(checksum, validate=True)
+    except binascii.Error:
+        return None
+    return raw.hex() if len(raw) == 32 else None

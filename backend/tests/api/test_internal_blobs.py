@@ -39,6 +39,7 @@ from scadbuddy.slicing.store import NativeSliceStore
 from scadbuddy.slicing.transfer import (
     INTERNAL_BLOBS,
     PENDING_PREFIX,
+    SLICED_MEDIA_TYPE,
     SLICED_OUTPUT_META,
     TRANSFER_HEADER,
     TRANSFER_REFUSED,
@@ -54,6 +55,7 @@ from scadbuddy.store.content import ContentStore
 from scadbuddy.store.content_models import BlobMissingError, BlobScope
 from scadbuddy.store.index import Pool
 from scadbuddy.store.refs import BlobRefs
+from scadbuddy.store.s3 import STAGED_PUT_HEADERS, Frozen, S3ContentBackend
 from tests.support.store import local_content
 
 pytestmark = pytest.mark.requires_postgres
@@ -586,3 +588,127 @@ def test_finish_put_refuses_a_key_no_longer_stored(blob_client: TestClient) -> N
     )
     with pytest.raises(TransferRecordError, match="no longer stored"):
         _finish(blob_client, put, b"gone")
+
+
+# The sliced 3MF's presigned PUT on an S3 store (#4231): the worker writes a staging
+# object straight to S3, and the record step checks it and stores it.
+
+
+def _staged_put(client: TestClient) -> PendingPut:
+    assert client.portal is not None
+    put: PendingPut = client.portal.call(_transfers(client).mint_output_put)
+    return put
+
+
+def _s3(client: TestClient) -> S3ContentBackend:
+    backend = _content(client).backend
+    assert isinstance(backend, S3ContentBackend)
+    return backend
+
+
+def _staging_left(client: TestClient) -> list[str]:
+    assert client.portal is not None
+
+    async def keys() -> list[str]:
+        return [key async for key, _ in _s3(client).staged_objects()]
+
+    left: list[str] = client.portal.call(keys)
+    return left
+
+
+def _put_staged(put: PendingPut, body: bytes) -> None:
+    response = httpx.put(put.url.url, headers=put.url.headers, content=body, follow_redirects=False)
+    assert response.status_code == 200, response.text
+
+
+def test_the_sliced_output_puts_straight_to_s3_and_its_record_stores_it(
+    blob_client: TestClient,
+) -> None:
+    put = _staged_put(blob_client)
+    assert put.staged
+    assert not put.url.url.startswith(INTERNAL)
+    assert put.url.headers == {"Content-Type": SLICED_MEDIA_TYPE, **STAGED_PUT_HEADERS}
+    _put_staged(put, b"sliced")
+    key = _finish(blob_client, put, b"sliced")
+    assert key == f"slice-{hashlib.sha256(b'sliced').hexdigest()}"
+    content = _content(blob_client)
+    assert blob_client.portal is not None
+    stat = blob_client.portal.call(content.stat, key)
+    assert stat is not None
+    assert blob_client.portal.call(content.read, stat.ref) == b"sliced"
+    assert stat.meta == SLICED_OUTPUT_META
+    # The staging object and its frozen copy are both gone.
+    assert _staging_left(blob_client) == []
+
+
+def test_a_retried_record_of_a_staged_put_answers_its_key(blob_client: TestClient) -> None:
+    put = _staged_put(blob_client)
+    _put_staged(put, b"again")
+    first = _finish(blob_client, put, b"again")
+    # The staging object is gone; `transfer_puts` answers the second record.
+    assert _finish(blob_client, put, b"again") == first
+
+
+def test_a_staged_put_of_other_bytes_than_reported_is_refused(blob_client: TestClient) -> None:
+    put = _staged_put(blob_client)
+    _put_staged(put, b"what was sliced")
+    with pytest.raises(TransferRecordError):
+        _finish(blob_client, put, b"what was said")
+    content = _content(blob_client)
+    assert blob_client.portal is not None
+    claimed = f"slice-{hashlib.sha256(b'what was said').hexdigest()}"
+    assert blob_client.portal.call(content.stat, claimed) is None
+    assert _staging_left(blob_client) == []
+
+
+def test_a_staged_put_nothing_was_put_to_is_refused(blob_client: TestClient) -> None:
+    with pytest.raises(TransferRecordError, match="nothing was PUT"):
+        _finish(blob_client, _staged_put(blob_client), b"never sent")
+
+
+def test_a_staged_put_past_the_cap_is_refused(blob_client: TestClient) -> None:
+    put = _staged_put(blob_client)
+    _put_staged(put, b"too big")
+    assert blob_client.portal is not None
+    with pytest.raises(TransferRecordError, match="past 3"):
+        blob_client.portal.call(
+            partial(
+                _transfers(blob_client).finish_put,
+                put,
+                sha256=hashlib.sha256(b"too big").hexdigest(),
+                size=7,
+                max_size=3,
+            )
+        )
+    assert _staging_left(blob_client) == []
+
+
+def test_a_store_whose_copy_answers_no_checksum_hashes_the_frozen_copy(
+    blob_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = _s3(blob_client)
+    freeze = backend.freeze_staged
+
+    async def no_checksum(key: str, frozen: str) -> Frozen | None:
+        copy = await freeze(key, frozen)
+        return None if copy is None else Frozen(copy.size, copy.etag, None)
+
+    monkeypatch.setattr(backend, "freeze_staged", no_checksum)
+    put = _staged_put(blob_client)
+    _put_staged(put, b"hashed here")
+    with pytest.raises(TransferRecordError):
+        _finish(blob_client, put, b"hashed elsewhere")
+    put = _staged_put(blob_client)
+    _put_staged(put, b"hashed here")
+    assert _finish(blob_client, put, b"hashed here") == (
+        f"slice-{hashlib.sha256(b'hashed here').hexdigest()}"
+    )
+
+
+def test_the_sliced_output_off_s3_puts_through_the_route(tmp_path: Path, pool: Pool) -> None:
+    content = local_content(tmp_path / "blobs", pool)
+    transfers = Transfers(content, TransferPuts(pool), internal_base_url=INTERNAL, secret=b"k" * 32)
+    put = asyncio.run(transfers.mint_output_put())
+    assert not put.staged
+    assert put.pending_key.startswith(PENDING_PREFIX)
+    assert put.url.url == f"{INTERNAL}{INTERNAL_BLOBS}/{put.pending_key}"
