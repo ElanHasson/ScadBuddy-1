@@ -357,6 +357,9 @@ Its video is the camera footage of its time range; no bytes are copied.
   is registered (`flows/builtin.py` `ensure_builtin`), with an event trigger on
   `print.recording.ended` that it makes once: the first start that finds a version the build wrote and no `builtin_flow_triggers` row for the flow makes it (`TriggerStore.make_builtin`). A new build's
   version moves only the triggers the build made; a person's edit of the flow stops that.
+  A trigger whose standing grant a person approved keeps it through the move
+  (`camera/builtin_flows.py` `_move_own`, over `flows/builtin.py` `move_keeping_grant`), and
+  stays on its version with a notice when the new version calls what the grant does not admit.
   A run waits for the tail (`camera_print_tail_seconds`) plus 30 s for the last segments'
   index, then calls the agent tool `print_video_produce` (core's
   `POST …/{id}/video`), which freezes the video and publishes `print.video.produced`. No
@@ -447,7 +450,7 @@ Its video is the camera footage of its time range; no bytes are copied.
   SHA-256 of the segment keys: a second download of the same video within a day signs the file that
   exists (an older one is built again), and each build first deletes the exports older than a day plus the longest URL life (`export.py` `EXPORT_KEEP` plus `URL_LIFE`, 6 hours). The answer is a
   presigned GET for 1 hour with `Content-Disposition: attachment`. All asks for one file join
-  one activity (its id is the export id); a request that joined another request's run
+  one activity (its id is `camera-export-` followed by the export id's first 40 characters); a request that joined another request's run
   cannot open that run's sealed answer, so it starts the activity again, which finds the file.
   The route waits 20 s, then answers 202 `{status: building}` while the file is made; it
   answers 409 `recording_open` while the video may still grow, 404 `no_footage`, 422
