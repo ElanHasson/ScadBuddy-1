@@ -712,3 +712,32 @@ def test_the_sliced_output_off_s3_puts_through_the_route(tmp_path: Path, pool: P
     assert not put.staged
     assert put.pending_key.startswith(PENDING_PREFIX)
     assert put.url.url == f"{INTERNAL}{INTERNAL_BLOBS}/{put.pending_key}"
+
+
+def test_a_staged_put_that_grows_after_its_size_check_is_refused(
+    blob_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The cap holds on the frozen copy, not only on the HEAD before it."""
+    backend = _s3(blob_client)
+    put = _staged_put(blob_client)
+    _put_staged(put, b"ok")
+    size = backend.staged_size
+
+    async def then_grow(key: str) -> int | None:
+        held = await size(key)
+        _put_staged(put, b"grown past the cap")
+        return held
+
+    monkeypatch.setattr(backend, "staged_size", then_grow)
+    assert blob_client.portal is not None
+    with pytest.raises(TransferRecordError, match="past 3"):
+        blob_client.portal.call(
+            partial(
+                _transfers(blob_client).finish_put,
+                put,
+                sha256=hashlib.sha256(b"grown past the cap").hexdigest(),
+                size=len(b"grown past the cap"),
+                max_size=3,
+            )
+        )
+    assert _staging_left(blob_client) == []

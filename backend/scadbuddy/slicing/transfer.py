@@ -282,6 +282,9 @@ class Transfers:
             frozen = await backend.freeze_staged(staged, frozen_key)
             if frozen is None:
                 raise TransferRecordError(f"nothing was PUT to {staged}")
+            # The frozen copy is what is stored: a PUT after the HEAD above may have grown it.
+            if max_size is not None and frozen.size > max_size:
+                raise TransferRecordError(f"{staged} holds {frozen.size} bytes, past {max_size}")
             found = _hex(frozen.sha256) or await backend.staged_sha256(frozen_key)
             if frozen.size != size or found != sha256:
                 raise TransferRecordError(
