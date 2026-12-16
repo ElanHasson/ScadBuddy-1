@@ -808,10 +808,12 @@ function SpoolForm() {
   const belowLabel = empty && insertCheck?.reason === 'below_label' && insertCheck.insert_type_id === empty.id ? insertCheck : null
   const resolution: Resolution | null = belowLabel ? (resolutionChoice?.reading === scale ? resolutionChoice.resolution : (belowLabel.default ?? 'tared')) : null
   const chosen = belowLabel?.resolutions.find((one) => one.kind === resolution) ?? null
-  const filament = chosen ? chosen.filament_g : empty && reading.trim() !== '' && Number.isFinite(scale) ? scale - empty.empty_weight_g : scale
-  const readingOk = reading.trim() !== '' && DECIMAL.test(reading.trim()) && filament >= 0
   /** Only an offer for the insert the form shows: an unsaved change of insert has none. */
   const offer = empty && insertCheck?.offer?.insert_type_id === empty.id ? insertCheck.offer : null
+  /** An empty spool's reading is judged against the offer's new empty weight, not the weight on file. */
+  const emptyOffer = spoolEmpty && offer?.kind === 'empty_spool' ? offer : null
+  const filament = chosen ? chosen.filament_g : emptyOffer && reading.trim() !== '' && Number.isFinite(scale) ? scale - emptyOffer.new_empty_weight_g : empty && reading.trim() !== '' && Number.isFinite(scale) ? scale - empty.empty_weight_g : scale
+  const readingOk = reading.trim() !== '' && DECIMAL.test(reading.trim()) && filament >= 0
   const offerChecked = offer ? (offerChoice?.reading === offer.reading_g ? offerChoice.checked : offer.checked_by_default) : false
   const emptyKind = offer?.kind === 'empty_spool'
   /** Accepts a checked offer first, so the weighing's filament is the reading less the new empty weight (D3). */
