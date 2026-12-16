@@ -52,7 +52,7 @@ from scadbuddy.slicing.transfer import (
 )
 from scadbuddy.slicing.transfer_token import TokenError, TransferToken, sign, transfer_key, verify
 from scadbuddy.store.content import ContentStore
-from scadbuddy.store.content_models import BlobMissingError, BlobScope
+from scadbuddy.store.content_models import BlobKind, BlobMissingError, BlobScope
 from scadbuddy.store.index import Pool
 from scadbuddy.store.refs import BlobRefs
 from scadbuddy.store.s3 import STAGED_PUT_HEADERS, Frozen, S3ContentBackend
@@ -740,4 +740,53 @@ def test_a_staged_put_that_grows_after_its_size_check_is_refused(
                 max_size=3,
             )
         )
+    assert _staging_left(blob_client) == []
+
+
+def test_a_transient_failure_leaves_the_staged_put_for_the_retry(
+    blob_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only a refusal or a recorded put removes the staging object; any other failure
+    keeps it, so the activity's retry still finds it."""
+    backend = _s3(blob_client)
+    copy = backend.copy_staged
+    calls: list[str] = []
+
+    async def fails_once(key: str, kind: BlobKind, sha256: str) -> str:
+        calls.append(key)
+        if len(calls) == 1:
+            raise RuntimeError("store throttled")
+        return await copy(key, kind, sha256)
+
+    monkeypatch.setattr(backend, "copy_staged", fails_once)
+    put = _staged_put(blob_client)
+    _put_staged(put, b"try again")
+    with pytest.raises(RuntimeError, match="throttled"):
+        _finish(blob_client, put, b"try again")
+    assert _staging_left(blob_client) == [put.pending_key]
+    assert _finish(blob_client, put, b"try again") == (
+        f"slice-{hashlib.sha256(b'try again').hexdigest()}"
+    )
+    assert _staging_left(blob_client) == []
+
+
+def test_a_staged_put_of_bytes_already_stored_reuses_their_key(
+    blob_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = _staged_put(blob_client)
+    _put_staged(first, b"same bytes")
+    key = _finish(blob_client, first, b"same bytes")
+    backend = _s3(blob_client)
+    copy = backend.copy_staged
+    copies: list[str] = []
+
+    async def counted(staged: str, kind: BlobKind, sha256: str) -> str:
+        copies.append(staged)
+        return await copy(staged, kind, sha256)
+
+    monkeypatch.setattr(backend, "copy_staged", counted)
+    again = _staged_put(blob_client)
+    _put_staged(again, b"same bytes")
+    assert _finish(blob_client, again, b"same bytes") == key
+    assert copies == []
     assert _staging_left(blob_client) == []

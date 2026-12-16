@@ -232,7 +232,7 @@ class Transfers:
         self, put: PendingPut, *, sha256: str, size: int, max_size: int | None = None
     ) -> str:
         """The key the PUT to ``put`` was stored under, once the worker's reported
-        sha256 and size are the ones the route stored and the key is stored still (the
+        sha256 and size are the ones stored and the key is stored still (the
         `slice` kind is swept, and nothing holds it until the caller's `BlobRefs.add`).
 
         The key is marked a slicer's output (:data:`SLICED_OUTPUT_META`), the one mark
