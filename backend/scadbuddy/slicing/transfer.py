@@ -267,12 +267,15 @@ class Transfers:
         stored; its size is the store's and its SHA-256 the copy's checksum, or, from a
         store that answers none, the frozen copy's bytes hashed as they stream in. Only
         then is it copied to its content key (`S3ContentBackend.copy_staged`) and
-        indexed (`ContentStore.adopt`). Both staging objects are deleted after, whatever
-        the outcome (best effort: `sweep_staged` takes one left behind)."""
+        indexed (`ContentStore.adopt`). The frozen copy is deleted after, whatever the
+        outcome; ``staged`` only once it is recorded or refused (`TransferRecordError`),
+        so a retry after any other failure still finds it (best effort: `sweep_staged`
+        takes one left behind)."""
         backend = self.content.backend
         if not isinstance(backend, S3ContentBackend):
             raise TransferRecordError(f"{staged} is a staging object, and the store is not S3")
         frozen_key = f"{staged}.{secrets.token_hex(8)}.frozen"
+        removed = [frozen_key]
         try:
             held = await backend.staged_size(staged)
             if held is None:
@@ -305,8 +308,12 @@ class Transfers:
                 sha256=sha256,
                 size=size,
             )
+            removed.append(staged)
+        except TransferRecordError:
+            removed.append(staged)
+            raise
         finally:
-            for key in (frozen_key, staged):
+            for key in removed:
                 try:
                     await backend.remove_staged(key)
                 except Exception:
