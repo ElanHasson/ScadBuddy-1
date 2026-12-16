@@ -2176,6 +2176,7 @@ const tools: Tool[] = [
         )
         filament_g = accepted.filament_g
       }
+      if (empty) filament_g = 0
       if (filament_g === null) throw new ToolError('no empty weight known for this spool; pass grams')
       const event = await ok(
         backend.POST('/api/v1/filament/spools/{spool_id}/events', {

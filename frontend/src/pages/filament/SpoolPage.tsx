@@ -812,7 +812,7 @@ function SpoolForm() {
   const offer = empty && insertCheck?.offer?.insert_type_id === empty.id ? insertCheck.offer : null
   /** An empty spool's reading is judged against the offer's new empty weight, not the weight on file. */
   const emptyOffer = spoolEmpty && offer?.kind === 'empty_spool' ? offer : null
-  const filament = chosen ? chosen.filament_g : emptyOffer && reading.trim() !== '' && Number.isFinite(scale) ? scale - emptyOffer.new_empty_weight_g : empty && reading.trim() !== '' && Number.isFinite(scale) ? scale - empty.empty_weight_g : scale
+  const filament = chosen ? chosen.filament_g : emptyOffer && reading.trim() !== '' && Number.isFinite(scale) ? 0 : empty && reading.trim() !== '' && Number.isFinite(scale) ? scale - empty.empty_weight_g : scale
   const readingOk = reading.trim() !== '' && DECIMAL.test(reading.trim()) && filament >= 0
   const offerChecked = offer ? (offerChoice?.reading === offer.reading_g ? offerChoice.checked : offer.checked_by_default) : false
   const emptyKind = offer?.kind === 'empty_spool'
@@ -839,7 +839,7 @@ function SpoolForm() {
         }
         throw cause
       }
-      grams = accepted.filament_g
+      grams = emptyOffer ? 0 : accepted.filament_g
       setLists((was) => (was ? { ...was, insertTypes: was.insertTypes.map((one) => (one.id === accepted.insert_type.id ? accepted.insert_type : one)) } : was))
     }
     // #7682: with an empty weight the reading goes too, so the event keeps its breakdown.
