@@ -52,7 +52,7 @@ from scadbuddy.slicing.transfer import (
 )
 from scadbuddy.slicing.transfer_token import TokenError, TransferToken, sign, transfer_key, verify
 from scadbuddy.store.content import ContentStore
-from scadbuddy.store.content_models import BlobKind, BlobMissingError, BlobScope
+from scadbuddy.store.content_models import BlobKind, BlobMissingError, BlobScope, StoreFullError
 from scadbuddy.store.index import Pool
 from scadbuddy.store.refs import BlobRefs
 from scadbuddy.store.s3 import STAGED_PUT_HEADERS, Frozen, S3ContentBackend
@@ -767,6 +767,22 @@ def test_a_transient_failure_leaves_the_staged_put_for_the_retry(
     assert _finish(blob_client, put, b"try again") == (
         f"slice-{hashlib.sha256(b'try again').hexdigest()}"
     )
+    assert _staging_left(blob_client) == []
+
+
+def test_a_full_store_refuses_a_staged_put_at_once(
+    blob_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A full store is a refusal, not a failure the activity retries."""
+
+    def full(size: int) -> None:
+        raise StoreFullError("the store is full")
+
+    monkeypatch.setattr(_content(blob_client), "_require_room", full)
+    put = _staged_put(blob_client)
+    _put_staged(put, b"no room")
+    with pytest.raises(TransferRecordError, match="no room"):
+        _finish(blob_client, put, b"no room")
     assert _staging_left(blob_client) == []
 
 

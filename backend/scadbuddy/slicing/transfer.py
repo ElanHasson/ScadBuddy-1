@@ -34,7 +34,12 @@ from pydantic import BaseModel, ConfigDict
 from scadbuddy.slicing.models import TransferUrl
 from scadbuddy.slicing.transfer_token import Method, TransferToken, sign
 from scadbuddy.store.content import ContentStore
-from scadbuddy.store.content_models import BlobKind, BlobMissingError, content_index_key
+from scadbuddy.store.content_models import (
+    BlobKind,
+    BlobMissingError,
+    StoreFullError,
+    content_index_key,
+)
 from scadbuddy.store.s3 import STAGED_PUT_HEADERS, S3ContentBackend, staging_key
 
 logger = logging.getLogger(__name__)
@@ -294,13 +299,16 @@ class Transfers:
                     f"{staged} was PUT as {frozen.size} bytes of sha256 {found},"
                     f" not {size} bytes of {sha256}"
                 )
-            await self.content.adopt(
-                SLICE_KIND,
-                sha256=sha256,
-                size=size,
-                slug=None,
-                place=lambda: backend.copy_staged(frozen_key, SLICE_KIND, sha256),
-            )
+            try:
+                await self.content.adopt(
+                    SLICE_KIND,
+                    sha256=sha256,
+                    size=size,
+                    slug=None,
+                    place=lambda: backend.copy_staged(frozen_key, SLICE_KIND, sha256),
+                )
+            except StoreFullError as full:
+                raise TransferRecordError(f"the store has no room for {staged}: {full}") from full
             await asyncio.to_thread(
                 self.puts.record,
                 staged,
