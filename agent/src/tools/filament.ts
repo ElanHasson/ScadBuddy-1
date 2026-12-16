@@ -2047,6 +2047,11 @@ const tools: Tool[] = [
       '`true` is refused (`insert_weight_changed`) with nothing booked: call again without `accept_insert_weight` and ' +
       'tell the person the new numbers. A spool weighed into a mean of several readings can end a few grams off its label weight, ' +
       'so it gets no later offer (`not_full`). ' +
+      "With `empty: true` (#7300) the spool's filament is used up and the reading is its empty spool and insert: the " +
+      "offer's `kind` is `empty_spool`, its `derived_g` the reading, and accepting makes the insert's weight the mean of " +
+      "its empty spools' readings, basis `weighed_empty`. It needs no label weight and no unused spool; a reading above " +
+      'the label weight is `derived_too_heavy`. Pass `empty` only when the user says the spool is empty. An empty ' +
+      "spool's weighing is the better number, so its offer is checked by default over a derived weight. " +
       'A new spool read under its label weight (#7683): the check answers `reason: below_label` with `shortfall_g`, ' +
       '`resolutions` (`tared`: the scale was tared on the empty spool, the filament is the reading; `short`: the spool ' +
       'holds less than its label, the filament is the reading less the empty weight and the spool stops being added ' +
@@ -2062,6 +2067,10 @@ const tools: Tool[] = [
       grams: z.number().min(0).optional(),
       reading_g: z.number().positive().max(100000).optional().describe('Scale reading with the spool, in grams (weighed only)'),
       accept_insert_weight: z.boolean().optional().describe("After an offer: true takes its empty weight for the insert, false declines it (needs reading_g)"),
+      empty: z
+        .boolean()
+        .optional()
+        .describe("The spool's filament is used up: reading_g is its empty spool and insert (needs reading_g; only when the user says so)"),
       new_empty_weight_g: z
         .number()
         .int()
@@ -2083,18 +2092,18 @@ const tools: Tool[] = [
       'GET /api/v1/filament/spools/{spool_id}/insert-weight-offer',
       'POST /api/v1/filament/spools/{spool_id}/insert-weight',
     ],
-    summarize: ({ spool_id, kind, grams, reading_g, accept_insert_weight, resolution }) =>
+    summarize: ({ spool_id, kind, grams, reading_g, accept_insert_weight, resolution, empty }) =>
       kind === 'weighed'
         ? reading_g !== undefined
           ? accept_insert_weight === undefined && resolution === undefined
             ? // #7451-2: with an offer, or a reading under the label, this call books nothing; otherwise it books the weighing.
               `Check, or record, a reading of ${reading_g} g on spool ${spool_id}`
-            : `Record a reading of ${reading_g} g on spool ${spool_id}${accept_insert_weight ? ' and take its insert weight' : ''}${resolution ? ` (${resolution})` : ''}`
+            : `Record a reading of ${reading_g} g on ${empty ? 'empty ' : ''}spool ${spool_id}${accept_insert_weight ? ' and take its insert weight' : ''}${resolution ? ` (${resolution})` : ''}`
           : `Record ${grams ?? '?'} g on spool ${spool_id}`
         : kind === 'consumed_reset'
           ? `Reset the used counter of spool ${spool_id}`
           : `Record a drying of spool ${spool_id}`,
-    handler: async ({ spool_id, reading_g, accept_insert_weight, new_empty_weight_g, resolution, ...body }, { backend }) => {
+    handler: async ({ spool_id, reading_g, accept_insert_weight, new_empty_weight_g, resolution, empty, ...body }, { backend }) => {
       const path = { spool_id }
       // #7450-2: an accept names the weight the person approved, so a mean that moved after the offer is refused.
       if (accept_insert_weight && new_empty_weight_g === undefined) {
@@ -2104,6 +2113,7 @@ const tools: Tool[] = [
       if (reading_g === undefined) {
         if (accept_insert_weight) throw new ToolError('accept_insert_weight needs reading_g')
         if (resolution) throw new ToolError('resolution needs reading_g')
+        if (empty) throw new ToolError('empty needs reading_g')
         return json(
           await ok(
             backend.POST('/api/v1/filament/spools/{spool_id}/events', { params: { path }, body }),
@@ -2115,6 +2125,7 @@ const tools: Tool[] = [
       if (body.grams !== undefined) throw new ToolError('give reading_g or grams, not both')
       if (resolution) {
         if (accept_insert_weight) throw new ToolError('a resolution and accept_insert_weight never meet on one reading')
+        if (empty) throw new ToolError('a resolution is for a new spool, not an empty one')
         const event = await ok(
           backend.POST('/api/v1/filament/spools/{spool_id}/events', {
             params: { path },
@@ -2126,7 +2137,7 @@ const tools: Tool[] = [
       }
       const check = await ok(
         backend.GET('/api/v1/filament/spools/{spool_id}/insert-weight-offer', {
-          params: { path, query: { reading_g } },
+          params: { path, query: empty ? { reading_g, empty } : { reading_g } },
         }),
         `check the insert weight of spool ${spool_id}`,
       )
@@ -2159,7 +2170,7 @@ const tools: Tool[] = [
           backend.POST('/api/v1/filament/spools/{spool_id}/insert-weight', {
             params: { path },
             // #7450-2: a mean that moved after the person saw the offer is a 409 `insert_weight_changed`.
-            body: { reading_g, new_empty_weight_g: new_empty_weight_g! },
+            body: { reading_g, new_empty_weight_g: new_empty_weight_g!, ...(empty ? { empty } : {}) },
           }),
           `take the insert weight of spool ${spool_id}`,
         )

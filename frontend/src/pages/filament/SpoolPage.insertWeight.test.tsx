@@ -40,7 +40,29 @@ function recorded(method: string, match: RegExp) {
   return seen
 }
 
-const OVERFILL = "Makers overfill by about 10-30 g, so this estimate comes out slightly heavy. To correct it, edit the insert's empty weight in the catalog."
+const OVERFILL = 'Makers overfill by about 10-30 g, so this estimate comes out slightly heavy. To weigh it exactly, weigh one of these spools once it is empty.'
+
+describe("the weigh form takes an empty spool's weight as its insert's (#7300)", () => {
+  it('checks the reading as an empty spool, offers it checked over a placeholder and saves it as weighed empty', async () => {
+    await upsertCatalog('insert-types', { note: 'Placeholder weight, not measured.' }, IT.CARDBOARD)
+    const checks = recorded('GET', /\/insert-weight-offer$/)
+    const accepts = recorded('POST', /\/insert-weight$/)
+    const { user } = open(9)
+    await heading(9)
+    await user.click(screen.getByRole('checkbox', { name: 'The spool is empty: this reading is the spool alone' }))
+    await user.type(screen.getByLabelText('Scale reading, with the spool (g)'), '182')
+    const panel = await screen.findByRole('group', { name: 'Empty spool weight from this empty spool' })
+    expect(checks.map((one) => one.url)).toContain(`/api/v1/filament/spools/${spoolId(9)}/insert-weight-offer?reading_g=182&empty=true`)
+    const row = (term: string) => within(panel).getByText(term, { selector: 'dt' }).nextElementSibling
+    expect(row('This spool, weighed empty')).toHaveTextContent('182 g')
+    expect(within(panel).queryByText('Label weight')).toBeNull()
+    expect(within(panel).queryByText(OVERFILL)).toBeNull()
+    expect(within(panel).getByRole('checkbox', { name: 'Save 182 g as the empty weight of Cardboard spool' })).toBeChecked()
+    await user.click(screen.getByRole('button', { name: 'Record weighing' }))
+    await waitFor(() => expect(accepts.map((one) => one.body)).toEqual([{ reading_g: 182, new_empty_weight_g: 182, empty: true }]))
+    await waitFor(async () => expect((await listCatalog('insert-types')).find((one) => one.id === IT.CARDBOARD)).toMatchObject({ empty_weight_g: 182, empty_weight_basis: 'weighed_empty' }))
+  })
+})
 
 describe('the weigh form offers an insert weight from a new spool (#7280)', () => {
   it('shows the offer with its numbers, unchecked over a catalog weight', async () => {
