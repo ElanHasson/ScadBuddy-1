@@ -176,27 +176,42 @@ func (d *DB) migrate(ctx context.Context, dbURL, before string) error {
 		return err
 	}
 	defer conn.Close(ctx)
+	// Apply sets in order. Within a set, files are applied in id order. The
+	// sets are kept separate (not merged) so cross-set ordering matches the
+	// caller's configured sequence.
 	for _, set := range d.cfg.Sets {
 		files, err := migrate.Load(set.FS)
 		if err != nil {
 			return err
 		}
-		if before != "" {
-			filtered := make([]migrate.File, 0, len(files))
-			for _, f := range files {
-				if f.ID >= before {
-					break
-				}
-				filtered = append(filtered, f)
+		for _, f := range files {
+			if before != "" && f.ID >= before {
+				break
 			}
-			files = filtered
+			sub, err := subFS(set.FS, []migrate.File{f})
+			if err != nil {
+				return err
+			}
+			if _, err := migrate.Apply(ctx, conn, sub, set.Ledger, migrate.Options{LockKey: set.LockKey}); err != nil {
+				return err
+			}
 		}
-		sub, err := subFS(set.FS, files)
-		if err != nil {
-			return err
+		// Ensure the ledger exists even when this set applied nothing.
+		appliedAny := false
+		for _, f := range files {
+			if before == "" || f.ID < before {
+				appliedAny = true
+				break
+			}
 		}
-		if _, err := migrate.Apply(ctx, conn, sub, set.Ledger, migrate.Options{LockKey: set.LockKey}); err != nil {
-			return err
+		if !appliedAny {
+			empty, err := subFS(set.FS, nil)
+			if err != nil {
+				return err
+			}
+			if _, err := migrate.Apply(ctx, conn, empty, set.Ledger, migrate.Options{LockKey: set.LockKey}); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
