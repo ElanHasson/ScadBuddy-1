@@ -14,7 +14,10 @@ func testURL(t *testing.T) string {
 	t.Helper()
 	url := os.Getenv("PGKIT_TEST_DATABASE_URL")
 	if url == "" {
-		if os.Getenv("PGKIT_TEST_POSTGRES_REQUIRED") != "" {
+		url = os.Getenv("SCADBUDDY_TEST_DATABASE_URL")
+	}
+	if url == "" {
+		if os.Getenv("PGKIT_TEST_POSTGRES_REQUIRED") != "" || os.Getenv("SCADBUDDY_TEST_POSTGRES_REQUIRED") != "" {
 			t.Fatalf("PGKIT_TEST_DATABASE_URL is not set")
 		}
 		t.Skip("PGKIT_TEST_DATABASE_URL is not set")
